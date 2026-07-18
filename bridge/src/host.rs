@@ -80,6 +80,23 @@ pub struct PluginInfo {
     pub cid: TUID,
 }
 
+#[derive(Clone, serde::Serialize, Debug, PartialEq)]
+pub struct PluginParameterInfo {
+    pub id: u32,
+    pub title: String,
+    pub units: String,
+    #[serde(rename = "defaultNormalized")]
+    pub default_normalized: f64,
+    #[serde(rename = "stepCount")]
+    pub step_count: i32,
+    pub flags: i32,
+}
+
+fn utf16_cstr(value: &[u16]) -> String {
+    let len = value.iter().position(|ch| *ch == 0).unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..len])
+}
+
 pub fn default_scan_dirs() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")];
     if let Ok(lad) = std::env::var("LOCALAPPDATA") {
@@ -368,10 +385,22 @@ impl PluginInstance {
 
     /// Process a block. `input`: interleaved-planar stereo; `midi`: (offset, on, pitch, vel).
     /// Returns stereo output.
+    /// Backward-compatible process entry point without parameter automation.
     pub unsafe fn process(
         &mut self,
         in_l: &[f32], in_r: &[f32],
         midi: &[(u32, u8, u8, u8)],
+        playing: bool,
+        song_pos_samples: f64,
+    ) -> (Vec<f32>, Vec<f32>) {
+        self.process_with_params(in_l, in_r, midi, &[], playing, song_pos_samples)
+    }
+
+    pub unsafe fn process_with_params(
+        &mut self,
+        in_l: &[f32], in_r: &[f32],
+        midi: &[(u32, u8, u8, u8)],
+        params: &[(u32, u32, f64)],
         playing: bool,
         song_pos_samples: f64,
     ) -> (Vec<f32>, Vec<f32>) {
@@ -411,6 +440,11 @@ impl PluginInstance {
                 ev.push(e);
             }
         }
+
+        // VST3 values are normalized to [0, 1]. Multiple points for the same
+        // parameter retain their sample offsets within this process block.
+        (*self.param_changes_in).set_changes(params, frames);
+        (*self.param_changes_out).clear();
 
         let mut ctx = ProcessContext {
             state: (if playing { STATE_PLAYING } else { 0 }) | STATE_TEMPO_VALID | STATE_TIMESIG_VALID | STATE_PROJECT_TIME_MUSIC_VALID,
@@ -458,6 +492,27 @@ impl PluginInstance {
             }
         }
         (l, r)
+    }
+
+    pub unsafe fn get_parameters(&self) -> Result<Vec<PluginParameterInfo>, String> {
+        if self.controller.is_null() { return Ok(Vec::new()); }
+        let ctlvt = self.controller.vtbl::<IEditControllerVtbl>();
+        let count = (ctlvt.getParameterCount)(self.controller.0).max(0);
+        let mut parameters = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let mut info: ParameterInfo = std::mem::zeroed();
+            if (ctlvt.getParameterInfo)(self.controller.0, index, &mut info) == K_RESULT_OK {
+                parameters.push(PluginParameterInfo {
+                    id: info.id,
+                    title: utf16_cstr(&info.title),
+                    units: utf16_cstr(&info.units),
+                    default_normalized: info.defaultNormalizedValue,
+                    step_count: info.stepCount,
+                    flags: info.flags,
+                });
+            }
+        }
+        Ok(parameters)
     }
 
     pub unsafe fn get_state(&self) -> Result<Vec<u8>, String> {
@@ -601,6 +656,10 @@ impl Drop for PluginInstance {
             self.processor.release();
             (cvt.terminate)(self.component.0);
             self.component.release();
+            EventList::free(self.event_list);
+            ParamChanges::free(self.param_changes_in);
+            ParamChanges::free(self.param_changes_out);
+            ComponentHandler::free(self.handler);
         }
     }
 }

@@ -16,6 +16,10 @@ const browser = await chromium.launch({
   ],
 });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+await page.addInitScript(() => {
+  localStorage.setItem('wave-daw.language', 'en');
+  localStorage.setItem('wave-daw.theme', 'dark');
+});
 const errors = [];
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
 page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
@@ -29,6 +33,19 @@ const timeline = await page.locator('.timeline-wrap canvas').count();
 const strips = await page.locator('.strip').count();
 console.log(`toolbar=${toolbar} timelineCanvases=${timeline} mixerStrips=${strips}`);
 if (!toolbar || timeline < 2 || strips < 3) { console.error('UI structure missing'); process.exit(1); }
+
+// preferences: theme, live language switching, and in-app help
+const preferences = page.locator('.preferences-controls select');
+await preferences.nth(1).selectOption('light');
+const theme = await page.locator('html').getAttribute('data-theme');
+if (theme !== 'light') { console.error('light theme selection failed'); process.exit(1); }
+await preferences.nth(0).selectOption('ja');
+await page.waitForTimeout(100);
+if (!await page.getByRole('button', { name: '+ シンセトラック' }).count()) { console.error('Japanese switch failed'); process.exit(1); }
+await preferences.nth(0).selectOption('en');
+await page.getByRole('button', { name: 'Help' }).click();
+if (!await page.getByText('Bridge and Local Network Access', { exact: true }).count()) { console.error('help content missing'); process.exit(1); }
+await page.getByRole('button', { name: 'Close help' }).click();
 
 // bridge status (wave-bridge.exe must be running)
 const bridgeTxt = await page.locator('.toolbar button:has(.bridge-dot)').textContent();

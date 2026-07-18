@@ -90,14 +90,20 @@ export function defaultFx(): FxChain {
 }
 
 // Automatable parameter ids
-export type AutoParam =
+export type BuiltInAutoParam =
   | 'gain' | 'pan'
   | 'eq.low' | 'eq.mid' | 'eq.high'
   | 'delay.mix' | 'delay.feedback'
   | 'reverb.mix'
   | 'synth.cutoff';
 
-export const AUTO_PARAMS: { id: AutoParam; label: string; min: number; max: number; def: number; midiOnly?: boolean }[] = [
+/** VST parameter lanes use the stable project slot id, not the chain index. */
+export type VstAutoParam = `vst:${string}:${number}`;
+export type AutoParam = BuiltInAutoParam | VstAutoParam;
+
+export interface AutoParamDescriptor { id: AutoParam; label: string; min: number; max: number; def: number; midiOnly?: boolean }
+
+export const AUTO_PARAMS: AutoParamDescriptor[] = [
   { id: 'gain', label: 'Volume', min: 0, max: 1.5, def: 0.8 },
   { id: 'pan', label: 'Pan', min: -1, max: 1, def: 0 },
   { id: 'eq.low', label: 'EQ Low dB', min: -18, max: 18, def: 0 },
@@ -125,6 +131,16 @@ export interface BridgePluginSlot {
   kind: 'instrument' | 'fx';
   state?: string;         // base64 plugin state (component+controller)
   bypass: boolean;
+  parameters?: BridgeParameterInfo[];
+}
+
+export interface BridgeParameterInfo {
+  id: number;
+  title: string;
+  units: string;
+  defaultNormalized: number;
+  stepCount: number;
+  flags: number;
 }
 
 export interface AraSlot {
@@ -150,14 +166,16 @@ export interface Track {
   fx: FxChain;
   synth: SynthParams;     // used when kind==='midi'
   automation: AutomationLane[];
-  bridgeSlot: BridgePluginSlot | null;  // VST3 via bridge (instrument replaces synth, fx inserts pre-chain)
+  bridgeSlots: BridgePluginSlot[];      // VST3 chain (instrument first, followed by zero or more effects)
+  /** @deprecated v2 project migration input; new projects persist bridgeSlots. */
+  bridgeSlot?: BridgePluginSlot | null;
   araSlot: AraSlot | null;              // ARA plugin bound to this audio track
 }
 
 export interface Project {
   id: Id;
   name: string;
-  version: 2;
+  version: 3;
   bpm: number;
   timeSigNum: number;
   timeSigDen: number;
@@ -184,7 +202,7 @@ export function defaultTrack(kind: 'audio' | 'midi', index: number): Track {
     fx: defaultFx(),
     synth: defaultSynth(),
     automation: [],
-    bridgeSlot: null,
+    bridgeSlots: [],
     araSlot: null,
   };
 }
@@ -193,7 +211,7 @@ export function defaultProject(): Project {
   return {
     id: uid(),
     name: 'Untitled',
-    version: 2,
+    version: 3,
     bpm: 120,
     timeSigNum: 4,
     timeSigDen: 4,
@@ -236,8 +254,32 @@ export function laneValueAt(lane: AutomationLane, beat: number): number | null {
   return pts[pts.length - 1].value;
 }
 
-export function autoParamRange(param: AutoParam) {
-  return AUTO_PARAMS.find(a => a.id === param)!;
+export function vstAutoParam(slotId: string, parameterId: number): VstAutoParam {
+  return `vst:${slotId}:${parameterId}`;
+}
+
+export function parseVstAutoParam(param: AutoParam): { slotId: string; parameterId: number } | null {
+  if (!param.startsWith('vst:')) return null;
+  const lastColon = param.lastIndexOf(':');
+  if (lastColon <= 4) return null;
+  const parameterId = Number(param.slice(lastColon + 1));
+  if (!Number.isInteger(parameterId) || parameterId < 0 || parameterId > 0xffff_ffff) return null;
+  return { slotId: param.slice(4, lastColon), parameterId };
+}
+
+export function autoParamRange(param: AutoParam, track?: Track): AutoParamDescriptor {
+  const builtIn = AUTO_PARAMS.find(a => a.id === param);
+  if (builtIn) return builtIn;
+  const vst = parseVstAutoParam(param);
+  const slot = vst ? track?.bridgeSlots.find(s => s.id === vst.slotId) : undefined;
+  const info = vst ? slot?.parameters?.find(p => p.id === vst.parameterId) : undefined;
+  return {
+    id: param,
+    label: slot && info ? `${slot.name} · ${info.title}${info.units ? ` (${info.units})` : ''}` : 'VST Parameter',
+    min: 0,
+    max: 1,
+    def: info?.defaultNormalized ?? 0,
+  };
 }
 
 // ---- Serialization (structure is already JSON-safe) ----
@@ -254,12 +296,14 @@ export function deserializeProject(json: string): Project {
     t.fx ??= defaultFx();
     t.synth ??= defaultSynth();
     t.automation ??= [];
-    t.bridgeSlot ??= null;
+    t.bridgeSlots ??= t.bridgeSlot ? [t.bridgeSlot] : [];
+    delete t.bridgeSlot;
     t.araSlot ??= null;
     t.monitor ??= false;
   }
   p.audioFiles ??= [];
   p.masterFx ??= defaultFx();
   p.snap ??= 0.25;
+  p.version = 3;
   return p;
 }

@@ -2,7 +2,7 @@
 // looping, automation, recording and metronome.
 
 import type { Project, Track, AudioClip, MidiClip, AutoParam } from '../model';
-import { beatsToSeconds, laneValueAt, clipEndBeat } from '../model';
+import { beatsToSeconds, laneValueAt, clipEndBeat, parseVstAutoParam } from '../model';
 import { createFxChain, applyFxParams, updateReverbIr, type FxNodes } from './fx';
 import { scheduleNote, type VoiceHandle } from './synth';
 
@@ -16,13 +16,17 @@ export interface TrackNodes {
   bridgeNode: AudioNode | null; // externally managed bridge processing node
 }
 
+export interface ExternalAudioRoute { input: AudioNode; output: AudioNode }
+
 interface ScheduledSource { node: AudioBufferSourceNode; gain: GainNode; }
 
 export interface EngineCallbacks {
   /** Called to (re)create a bridge audio node for a track, or null when none. */
-  createBridgeNode?(track: Track): AudioNode | null;
+  createBridgeNode?(track: Track): AudioNode | ExternalAudioRoute | null;
   /** MIDI events for bridge instrument tracks (time = AudioContext time). */
   sendBridgeNote?(track: Track, on: boolean, pitch: number, velocity: number, time: number): void;
+  /** Normalized VST3 parameter event for one plugin in the track chain. */
+  sendBridgeParam?(track: Track, slotId: string, parameterId: number, value: number, time: number): void;
   onStop?(): void;
 }
 
@@ -90,6 +94,7 @@ export class Engine {
 
   private buildTrack(t: Track) {
     const clipBus = this.ctx.createGain();
+    if (t.araSlot) clipBus.gain.value = 0; // ARA renderer supplies the clip audio
     const preFx = this.ctx.createGain();
     const fx = createFxChain(this.ctx, t.fx, this.project.bpm);
     updateReverbIr(fx, this.ctx, t.fx.reverb.size, t.fx.reverb.damp);
@@ -98,9 +103,11 @@ export class Engine {
     const analyser = this.ctx.createAnalyser(); analyser.fftSize = 1024;
 
     let bridgeNode: AudioNode | null = null;
-    if (t.bridgeSlot && this.cb.createBridgeNode) bridgeNode = this.cb.createBridgeNode(t);
-    if (bridgeNode) {
-      clipBus.connect(bridgeNode); bridgeNode.connect(preFx);
+    const bridgeRoute = (t.bridgeSlots.length || t.araSlot) && this.cb.createBridgeNode ? this.cb.createBridgeNode(t) : null;
+    if (bridgeRoute) {
+      const input = 'input' in bridgeRoute ? bridgeRoute.input : bridgeRoute;
+      const output = 'output' in bridgeRoute ? bridgeRoute.output : bridgeRoute;
+      clipBus.connect(input); output.connect(preFx); bridgeNode = output;
     } else {
       clipBus.connect(preFx);
     }
@@ -269,7 +276,7 @@ export class Engine {
 
   private triggerNote(t: Track, pitch: number, vel: number, start: number, stop: number | null, cutoff?: number) {
     const n = this.tracks.get(t.id); if (!n) return;
-    if (t.bridgeSlot && t.bridgeSlot.kind === 'instrument' && this.cb.sendBridgeNote) {
+    if (t.bridgeSlots.some(s => s.kind === 'instrument' && !s.bypass) && this.cb.sendBridgeNote) {
       this.cb.sendBridgeNote(t, true, pitch, vel, start);
       if (stop !== null) this.cb.sendBridgeNote(t, false, pitch, vel, stop);
       return;
@@ -283,7 +290,7 @@ export class Engine {
   noteOn(t: Track, pitch: number, vel = 0.9) {
     void this.ctx.resume();
     const now = this.ctx.currentTime;
-    if (t.bridgeSlot?.kind === 'instrument' && this.cb.sendBridgeNote) { this.cb.sendBridgeNote(t, true, pitch, vel, now); return; }
+    if (t.bridgeSlots.some(s => s.kind === 'instrument' && !s.bypass) && this.cb.sendBridgeNote) { this.cb.sendBridgeNote(t, true, pitch, vel, now); return; }
     const n = this.tracks.get(t.id); if (!n) return;
     this.liveVoices.get(pitch)?.stop(now);
     this.liveVoices.set(pitch, scheduleNote(this.ctx, n.clipBus, t.synth, pitch, vel, now, null));
@@ -291,7 +298,7 @@ export class Engine {
 
   noteOff(t: Track, pitch: number) {
     const now = this.ctx.currentTime;
-    if (t.bridgeSlot?.kind === 'instrument' && this.cb.sendBridgeNote) { this.cb.sendBridgeNote(t, false, pitch, 0, now); return; }
+    if (t.bridgeSlots.some(s => s.kind === 'instrument' && !s.bypass) && this.cb.sendBridgeNote) { this.cb.sendBridgeNote(t, false, pitch, 0, now); return; }
     this.liveVoices.get(pitch)?.stop(now);
     this.liveVoices.delete(pitch);
   }
@@ -333,6 +340,18 @@ export class Engine {
     const anySolo = this.project.tracks.some(x => x.solo);
     const audible = !t.mute && (!anySolo || t.solo);
     for (const lane of lanes) {
+      const vst = parseVstAutoParam(lane.param);
+      if (vst) {
+        if (!this.cb.sendBridgeParam) continue;
+        const steps = 8;
+        for (let i = 0; i <= steps; i++) {
+          const b = b0 + ((b1 - b0) * i) / steps;
+          const v = laneValueAt(lane, b);
+          if (v === null) continue;
+          this.cb.sendBridgeParam(t, vst.slotId, vst.parameterId, Math.max(0, Math.min(1, v)), t0 + (b - b0) * spb);
+        }
+        continue;
+      }
       const param = this.resolveParam(n, lane.param, t, audible);
       if (!param) continue;
       const steps = 8;
@@ -359,6 +378,7 @@ export class Engine {
       case 'delay.feedback': return n.fx.delayFb.gain;
       case 'reverb.mix': return n.fx.reverbWet.gain;
       case 'synth.cutoff': return null; // handled per-note
+      default: return null; // VST parameters are forwarded through sendBridgeParam
     }
   }
 

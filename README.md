@@ -11,15 +11,16 @@ GitHub Pages 上で動作するマルチトラック Web DAW。Windows 用ロー
 ### Web 単体（Bridge 不要）
 - マルチトラックタイムライン（オーディオ / シンセトラック、波形表示、スナップ、ループ再生、メトロノーム）
 - オーディオ: 読込み（WAV/MP3/OGG/FLAC、D&D対応）、**マイク録音**、分割（Alt+クリック）、移動、トリム、フェードイン/アウト、クリップゲイン
-- MIDI ピアノロール（描画/移動/リサイズ/右ドラッグ消去、ベロシティレーン、キー試聴）と内蔵ポリシンセ（2OSC+Sub、フィルタ+エンベロープ）
+- MIDI ピアノロール（描画/移動/リサイズ/右ドラッグ消去、矩形複数選択、一括編集、Ctrl+C/V、ベロシティレーン、キー試聴）と内蔵ポリシンセ（2OSC+Sub、フィルタ+エンベロープ）
 - ミキサー: トラック毎フェーダー/パン/ミュート/ソロ/メーター + **EQ(3band) / コンプ / ディレイ(テンポ同期) / リバーブ**、マスターにも同一チェーン
-- オートメーション（音量/パン/EQ/ディレイ/リバーブ/シンセカットオフ、ポイント編集、再生・書き出しに反映）
+- オートメーション（音量/パン/EQ/ディレイ/リバーブ/シンセカットオフ/VST3公開パラメータ、ポイント編集、再生・書き出しに反映）
 - プロジェクトの IndexedDB 保存/読込み（自動保存付き）+ `.wdaw` ファイルのエクスポート/インポート（PCM 同梱）
 - **WAV 書き出し（マスター / トラック別ステム）** — OfflineAudioContext による正確なレンダリング
 - PWA / オフライン対応（Service Worker によるプリキャッシュ）
+- 日本語/英語の即時切替、ダーク/ライト/OS連動テーマ、基本操作・ショートカット・Bridge設定をまとめたアプリ内ヘルプ
 
 ### Windows Bridge 接続時（`wave-bridge.exe`）
-- `C:\Program Files\Common Files\VST3` を実スキャンし、**VST3 インストゥルメント/エフェクトをトラックに挿入**（サンプル精度 MIDI、ジッタバッファ付きストリーミング処理、WAV 書き出しにも反映）
+- `C:\Program Files\Common Files\VST3` を実スキャンし、**VST3 インストゥルメント/エフェクトをトラックごとの直列チェーンへ複数挿入**（並べ替え/バイパス、サンプル精度 MIDI・パラメータ変更、ジッタバッファ付きストリーミング処理、WAV 書き出しにも反映）
 - **プラグイン固有のネイティブ UI** をウィンドウ表示（IPlugView/HWND、リサイズ対応）
 - プラグイン状態（component + controller）の保存・復元（プロジェクトに保存）
 - **ARA2**: オーディオトラックに ARA プラグイン（Melodyne 等）をアタッチ → クリップ音声を ARA Audio Source として参照させ、タイムライン位置に Playback Region を同期、編集結果をリアルタイム再生。ドキュメントアーカイブの保存・復元、解析ノートの読み取りに対応
@@ -55,10 +56,15 @@ npm run build    # 本番ビルド
 # ブラウザスモークテスト（要: npx playwright install chromium）
 node scripts/ui-smoke.mjs http://localhost:4173/
 
+# Bridge WebSocket E2E（Bridge起動中、Vital/TH3がなければskip）
+npm run test:bridge -- ws://127.0.0.1:17890
+
 # Bridge
 cd bridge
 cargo test --test real_plugins -- --test-threads=1   # 実プラグイン統合テスト
 ```
+
+テスト用に既存Bridgeと併用する場合は、PowerShellで `$env:WAVE_DAW_BRIDGE_PORT=17891; cargo run` のように待受ポートを変更できます。
 
 `main` への push で GitHub Actions が自動的に Pages へデプロイします。
 
@@ -70,6 +76,8 @@ cargo test --test real_plugins -- --test-threads=1   # 実プラグイン統合�
 | インストゥルメント発音 | Vital | ノートオンで発音、リリースで減衰 |
 | エフェクト処理 | TH3 | 実信号の歪み処理を確認 |
 | 状態保存 | Vital | 174KB の状態を往復 |
+| VST3直列チェーン | Vital → TH3 | WebSocket E2Eで2段処理・音声出力を確認 |
+| VST3パラメータ | Vital | 2852パラメータ列挙、サンプルオフセット付き変更を確認 |
 | ARA2 バインド | Melodyne | ARAFactory 取得 → DocumentController → IPlugInEntryPoint2 バインド |
 | ARA2 音声参照 | Melodyne | ホスト AudioReader 経由で全サンプル読取を確認 |
 | ARA2 アーカイブ | Melodyne | 20KB のドキュメント保存・復元 |

@@ -3,7 +3,7 @@
 // via the supplied async callback before graph construction.
 
 import type { Project, Track, MidiClip, AudioClip, Note } from '../model';
-import { beatsToSeconds, laneValueAt, clipEndBeat, projectLengthBeats } from '../model';
+import { beatsToSeconds, secondsToBeats, laneValueAt, clipEndBeat, projectLengthBeats, parseVstAutoParam } from '../model';
 import { createFxChain, applyFxParams, updateReverbIr } from './fx';
 import { scheduleNote } from './synth';
 
@@ -13,6 +13,8 @@ export interface BridgeBakeInput {
   input: [Float32Array, Float32Array];
   /** absolute note events (seconds) for instrument plugins */
   notes: { pitch: number; velocity: number; startSec: number; endSec: number }[];
+  /** Sample-positioned normalized VST parameter events for every chain slot. */
+  parameterEvents: { sample: number; pluginIndex: number; paramId: number; value: number }[];
   sampleRate: number;
 }
 
@@ -39,6 +41,23 @@ function collectNotes(t: Track, bpm: number): { pitch: number; velocity: number;
   return out;
 }
 
+export function collectBridgeParameterEvents(
+  track: Track, bpm: number, sampleRate: number, frameCount: number, blockSize = 512,
+): { sample: number; pluginIndex: number; paramId: number; value: number }[] {
+  const events: { sample: number; pluginIndex: number; paramId: number; value: number }[] = [];
+  for (const lane of track.automation) {
+    if (!lane.enabled || !lane.points.length) continue;
+    const vst = parseVstAutoParam(lane.param); if (!vst) continue;
+    const pluginIndex = track.bridgeSlots.findIndex(slot => slot.id === vst.slotId);
+    if (pluginIndex < 0 || track.bridgeSlots[pluginIndex].bypass) continue;
+    for (let sample = 0; sample < frameCount; sample += blockSize) {
+      const value = laneValueAt(lane, secondsToBeats(sample / sampleRate, bpm));
+      if (value !== null) events.push({ sample, pluginIndex, paramId: vst.parameterId, value: Math.max(0, Math.min(1, value)) });
+    }
+  }
+  return events;
+}
+
 function scheduleClipSource(ctx: BaseAudioContext, dest: AudioNode, c: AudioClip, buf: AudioBuffer, bpm: number) {
   const when = beatsToSeconds(c.start, bpm);
   const src = ctx.createBufferSource(); src.buffer = buf;
@@ -54,14 +73,24 @@ function scheduleClipSource(ctx: BaseAudioContext, dest: AudioNode, c: AudioClip
   src.start(when, c.offset, dur);
 }
 
-/** Render the dry clip mixdown of an audio track (used as bridge FX input). */
+/** Render the dry clip/synth mixdown of a track (used as bridge FX input). */
 async function renderTrackDry(t: Track, project: Project, buffers: Map<string, AudioBuffer>, sampleRate: number, lengthS: number): Promise<[Float32Array, Float32Array]> {
   const frames = Math.max(1, Math.ceil(lengthS * sampleRate));
   const ctx = new OfflineAudioContext(2, frames, sampleRate);
   for (const c of t.clips) {
-    if (c.kind !== 'audio') continue;
-    const buf = buffers.get(c.fileId); if (!buf) continue;
-    scheduleClipSource(ctx, ctx.destination, c, buf, project.bpm);
+    if (c.kind === 'audio') {
+      const buf = buffers.get(c.fileId); if (!buf) continue;
+      scheduleClipSource(ctx, ctx.destination, c, buf, project.bpm);
+    } else {
+      const cutLane = t.automation.find(l => l.enabled && l.param === 'synth.cutoff' && l.points.length);
+      for (const n of c.notes) {
+        if (n.start < 0 || n.start >= c.length) continue;
+        const startBeat = c.start + n.start;
+        const start = beatsToSeconds(startBeat, project.bpm);
+        scheduleNote(ctx, ctx.destination, t.synth, n.pitch, n.velocity, start,
+          start + beatsToSeconds(n.length, project.bpm), cutLane ? laneValueAt(cutLane, startBeat) ?? undefined : undefined);
+      }
+    }
   }
   const out = await ctx.startRendering();
   return [out.getChannelData(0).slice(), out.getChannelData(1).slice()];
@@ -82,13 +111,16 @@ export async function renderProject(
   const baked = new Map<string, [Float32Array, Float32Array]>();
   if (opts.bridgeBaker) {
     for (const t of project.tracks) {
-      if (!t.bridgeSlot || t.bridgeSlot.bypass) continue;
+      const activeSlots = t.bridgeSlots.filter(s => !s.bypass);
+      if (!activeSlots.length) continue;
       if (opts.soloTrackId && t.id !== opts.soloTrackId) continue;
-      const notes = t.bridgeSlot.kind === 'instrument' ? collectNotes(t, project.bpm) : [];
-      const input: [Float32Array, Float32Array] = t.bridgeSlot.kind === 'fx'
-        ? await renderTrackDry(t, project, buffers, sampleRate, lengthS)
-        : [new Float32Array(frames), new Float32Array(frames)];
-      baked.set(t.id, await opts.bridgeBaker({ track: t, input, notes, sampleRate }));
+      const hasInstrument = activeSlots.some(s => s.kind === 'instrument');
+      const notes = hasInstrument ? collectNotes(t, project.bpm) : [];
+      const input: [Float32Array, Float32Array] = hasInstrument
+        ? [new Float32Array(frames), new Float32Array(frames)]
+        : await renderTrackDry(t, project, buffers, sampleRate, lengthS);
+      const parameterEvents = collectBridgeParameterEvents(t, project.bpm, sampleRate, frames);
+      baked.set(t.id, await opts.bridgeBaker({ track: t, input, notes, parameterEvents, sampleRate }));
     }
   }
 

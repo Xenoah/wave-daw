@@ -9,6 +9,7 @@ pub type TUID = [u8; 16];
 pub type TBool = u8;
 pub type ParamID = u32;
 pub type ParamValue = f64;
+pub type UnitID = i32;
 pub type SpeakerArrangement = u64;
 
 pub const K_RESULT_OK: Tresult = 0;
@@ -214,6 +215,19 @@ pub struct ProcessData {
     pub processContext: *mut ProcessContext,
 }
 
+/// VST3 parameter metadata returned by IEditController::getParameterInfo.
+#[repr(C)]
+pub struct ParameterInfo {
+    pub id: ParamID,
+    pub title: [u16; 128],
+    pub shortTitle: [u16; 128],
+    pub units: [u16; 128],
+    pub stepCount: i32,
+    pub defaultNormalizedValue: ParamValue,
+    pub unitId: UnitID,
+    pub flags: i32,
+}
+
 #[repr(C)]
 pub struct IAudioProcessorVtbl {
     pub base: FUnknownVtbl,
@@ -238,7 +252,7 @@ pub struct IEditControllerVtbl {
     pub setState: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
     pub getState: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Tresult,
     pub getParameterCount: unsafe extern "system" fn(*mut c_void) -> i32,
-    pub getParameterInfo: unsafe extern "system" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+    pub getParameterInfo: unsafe extern "system" fn(*mut c_void, i32, *mut ParameterInfo) -> Tresult,
     pub getParamStringByValue: unsafe extern "system" fn(*mut c_void, ParamID, ParamValue, *mut u16) -> Tresult,
     pub getParamValueByString: unsafe extern "system" fn(*mut c_void, ParamID, *mut u16, *mut ParamValue) -> Tresult,
     pub normalizedParamToPlain: unsafe extern "system" fn(*mut c_void, ParamID, ParamValue) -> ParamValue,

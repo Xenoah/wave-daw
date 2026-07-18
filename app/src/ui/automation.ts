@@ -1,8 +1,9 @@
 // Automation editor: per-track parameter lanes with draggable points.
 
 import type { App } from './app';
-import { AUTO_PARAMS, AutoParam, AutomationLane, autoParamRange, uid } from '../model';
+import { AUTO_PARAMS, AutoParam, AutomationLane, autoParamRange, uid, vstAutoParam } from '../model';
 import { el, btn } from './widgets';
+import { localizeElement, t as tr } from '../i18n';
 
 const PAD_L = 64;
 
@@ -24,15 +25,15 @@ export class AutomationEditor {
     this.bar = el('div', 'autom-bar');
     this.paramSel = el('select') as HTMLSelectElement;
     this.paramSel.addEventListener('change', () => this.draw());
-    this.bar.append(el('span', '', 'Param:'), this.paramSel);
-    this.bar.append(btn('レーン有効/無効', () => {
+    this.bar.append(localizeElement(el('span', '', tr('automation.parameter')), 'automation.parameter'), this.paramSel);
+    this.bar.append(localizeElement(btn(tr('automation.toggleLane'), () => {
       const lane = this.lane(false);
       if (lane) { lane.enabled = !lane.enabled; this.app.markDirty(); this.draw(); }
-    }));
-    this.bar.append(btn('クリア', () => {
+    }), 'automation.toggleLane'));
+    this.bar.append(localizeElement(btn(tr('automation.clear'), () => {
       const lane = this.lane(false);
       if (lane) { this.app.pushUndo(); lane.points = []; this.app.markDirty(); this.draw(); }
-    }));
+    }), 'automation.clear'));
     this.cvWrap = el('div', 'autom-canvas-wrap');
     this.cv = document.createElement('canvas'); this.cv.className = 'fill';
     this.cvWrap.append(this.cv);
@@ -63,6 +64,13 @@ export class AutomationEditor {
       const has = t?.automation.some(l => l.param === p.id && l.points.length);
       this.paramSel.append(new Option(p.label + (has ? ' ●' : ''), p.id));
     }
+    for (const slot of t?.bridgeSlots ?? []) {
+      for (const p of (slot.parameters ?? []).filter(p => (p.flags & 1) !== 0 && (p.flags & 2) === 0)) {
+        const id = vstAutoParam(slot.id, p.id);
+        const has = t?.automation.some(l => l.param === id && l.points.length);
+        this.paramSel.append(new Option(`${slot.name} · ${p.title}${p.units ? ` (${p.units})` : ''}${has ? ' ●' : ''}`, id));
+      }
+    }
     if ([...this.paramSel.options].some(o => o.value === cur)) this.paramSel.value = cur;
   }
 
@@ -90,9 +98,9 @@ export class AutomationEditor {
     const W = this.cvWrap.clientWidth, H = this.cvWrap.clientHeight;
     c.fillStyle = '#14161b'; c.fillRect(0, 0, W, H);
     const t = this.track();
-    if (!t) { c.fillStyle = '#7d8494'; c.fillText('トラックを選択してください', 20, 30); return; }
+    if (!t) { c.fillStyle = '#7d8494'; c.fillText(tr('automation.selectTrack'), 20, 30); return; }
     const param = this.paramSel.value as AutoParam;
-    const range = autoParamRange(param);
+    const range = autoParamRange(param, t);
     const lane = t.automation.find(l => l.param === param);
 
     // grid
@@ -133,7 +141,7 @@ export class AutomationEditor {
       }
     } else {
       c.fillStyle = '#5d6474'; c.font = '11px "Segoe UI"';
-      c.fillText('クリックでポイント追加 / 右クリックで削除 — ' + t.name + ' · ' + range.label, PAD_L + 12, 22);
+      c.fillText(tr('automation.hint', { track: t.name, parameter: range.label }), PAD_L + 12, 22);
     }
     // playhead
     const x = this.beatToX(this.app.engine.playheadBeats());
@@ -141,7 +149,7 @@ export class AutomationEditor {
   }
 
   private valFromY(y: number): number {
-    const range = autoParamRange(this.paramSel.value as AutoParam);
+    const range = autoParamRange(this.paramSel.value as AutoParam, this.track() ?? undefined);
     const H = this.cvWrap.clientHeight;
     const n = 1 - (y - 8) / (H - 16);
     return Math.max(range.min, Math.min(range.max, range.min + n * (range.max - range.min)));
@@ -154,7 +162,7 @@ export class AutomationEditor {
     const lane = this.lane(true); if (!lane) return;
     this.cv.setPointerCapture(e.pointerId);
     // near existing point?
-    const range = autoParamRange(lane.param);
+    const range = autoParamRange(lane.param, this.track() ?? undefined);
     const H = this.cvWrap.clientHeight;
     const valToY = (v: number) => 8 + (1 - (v - range.min) / (range.max - range.min)) * (H - 16);
     let idx = lane.points.findIndex(pt => Math.abs(this.beatToX(pt.beat) - x) < 7 && Math.abs(valToY(pt.value) - y) < 7);
@@ -189,7 +197,7 @@ export class AutomationEditor {
     const lane = this.lane(false); if (!lane) return;
     const r = this.cv.getBoundingClientRect();
     const x = e.clientX - r.left, y = e.clientY - r.top;
-    const range = autoParamRange(lane.param);
+    const range = autoParamRange(lane.param, this.track() ?? undefined);
     const H = this.cvWrap.clientHeight;
     const valToY = (v: number) => 8 + (1 - (v - range.min) / (range.max - range.min)) * (H - 16);
     const idx = lane.points.findIndex(pt => Math.abs(this.beatToX(pt.beat) - x) < 7 && Math.abs(valToY(pt.value) - y) < 7);

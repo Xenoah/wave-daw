@@ -175,6 +175,10 @@ impl ComponentHandler {
             edits: Mutex::new(Vec::new()),
         }))
     }
+
+    pub unsafe fn free(this: *mut ComponentHandler) {
+        ch_release(this as *mut c_void);
+    }
 }
 
 // ---------------------------------------------------------------- IEventList
@@ -227,9 +231,77 @@ impl EventList {
             events: Mutex::new(Vec::new()),
         }))
     }
+
+    pub unsafe fn free(this: *mut EventList) {
+        el_release(this as *mut c_void);
+    }
 }
 
-// ---------------------------------------------------------------- IParameterChanges (empty in / discard out)
+// ---------------------------------------------------------------- IParameterChanges / IParamValueQueue
+
+#[repr(C)]
+pub struct IParamValueQueueVtbl {
+    pub base: FUnknownVtbl,
+    pub getParameterId: unsafe extern "system" fn(*mut c_void) -> ParamID,
+    pub getPointCount: unsafe extern "system" fn(*mut c_void) -> i32,
+    pub getPoint: unsafe extern "system" fn(*mut c_void, i32, *mut i32, *mut ParamValue) -> Tresult,
+    pub addPoint: unsafe extern "system" fn(*mut c_void, i32, ParamValue, *mut i32) -> Tresult,
+}
+
+#[repr(C)]
+pub struct ParamValueQueue {
+    hdr: Header,
+    id: ParamID,
+    points: Mutex<Vec<(i32, ParamValue)>>,
+}
+
+static PARAM_VALUE_QUEUE_VTBL: IParamValueQueueVtbl = IParamValueQueueVtbl {
+    base: FUnknownVtbl { queryInterface: pvq_qi, addRef: add_ref_impl, release: pvq_release },
+    getParameterId: pvq_id, getPointCount: pvq_count, getPoint: pvq_get, addPoint: pvq_add,
+};
+
+release_impl!(pvq_release, ParamValueQueue);
+
+unsafe extern "system" fn pvq_qi(this: *mut c_void, iid: *const TUID, out: *mut *mut c_void) -> Tresult {
+    if iid_eq(iid, &IID_FUNKNOWN) || iid_eq(iid, &IID_IPARAM_VALUE_QUEUE) {
+        add_ref_impl(this); *out = this; K_RESULT_OK
+    } else { *out = std::ptr::null_mut(); K_NO_INTERFACE }
+}
+unsafe extern "system" fn pvq_id(this: *mut c_void) -> ParamID {
+    (*(this as *mut ParamValueQueue)).id
+}
+unsafe extern "system" fn pvq_count(this: *mut c_void) -> i32 {
+    (*(this as *mut ParamValueQueue)).points.lock().unwrap().len() as i32
+}
+unsafe extern "system" fn pvq_get(this: *mut c_void, i: i32, offset: *mut i32, value: *mut ParamValue) -> Tresult {
+    let queue = &*(this as *mut ParamValueQueue);
+    let points = queue.points.lock().unwrap();
+    match points.get(i as usize) {
+        Some((point_offset, point_value)) => {
+            if !offset.is_null() { *offset = *point_offset; }
+            if !value.is_null() { *value = *point_value; }
+            K_RESULT_OK
+        }
+        None => K_RESULT_FALSE,
+    }
+}
+unsafe extern "system" fn pvq_add(this: *mut c_void, offset: i32, value: ParamValue, index: *mut i32) -> Tresult {
+    let queue = &*(this as *mut ParamValueQueue);
+    let mut points = queue.points.lock().unwrap();
+    points.push((offset.max(0), value.clamp(0.0, 1.0)));
+    if !index.is_null() { *index = points.len() as i32 - 1; }
+    K_RESULT_OK
+}
+
+impl ParamValueQueue {
+    fn new(id: ParamID) -> *mut ParamValueQueue {
+        Box::into_raw(Box::new(ParamValueQueue {
+            hdr: Header { vtbl: &PARAM_VALUE_QUEUE_VTBL as *const _ as *const c_void, refs: AtomicU32::new(1) },
+            id,
+            points: Mutex::new(Vec::new()),
+        }))
+    }
+}
 
 #[repr(C)]
 pub struct IParameterChangesVtbl {
@@ -242,6 +314,7 @@ pub struct IParameterChangesVtbl {
 #[repr(C)]
 pub struct ParamChanges {
     hdr: Header,
+    queues: Mutex<Vec<*mut ParamValueQueue>>,
 }
 
 static PARAM_CHANGES_VTBL: IParameterChangesVtbl = IParameterChangesVtbl {
@@ -249,24 +322,115 @@ static PARAM_CHANGES_VTBL: IParameterChangesVtbl = IParameterChangesVtbl {
     getParameterCount: pc_count, getParameterData: pc_data, addParameterData: pc_add,
 };
 
-release_impl!(pc_release, ParamChanges);
+unsafe extern "system" fn pc_release(this: *mut c_void) -> u32 {
+    let h = &*(this as *mut Header);
+    let n = h.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if n == 0 {
+        let changes = Box::from_raw(this as *mut ParamChanges);
+        for queue in changes.queues.lock().unwrap().drain(..) {
+            pvq_release(queue as *mut c_void);
+        }
+    }
+    n
+}
 
 unsafe extern "system" fn pc_qi(this: *mut c_void, iid: *const TUID, out: *mut *mut c_void) -> Tresult {
     if iid_eq(iid, &IID_FUNKNOWN) || iid_eq(iid, &IID_IPARAMETER_CHANGES) {
         add_ref_impl(this); *out = this; K_RESULT_OK
     } else { *out = std::ptr::null_mut(); K_NO_INTERFACE }
 }
-unsafe extern "system" fn pc_count(_this: *mut c_void) -> i32 { 0 }
-unsafe extern "system" fn pc_data(_this: *mut c_void, _i: i32) -> *mut c_void { std::ptr::null_mut() }
-unsafe extern "system" fn pc_add(_this: *mut c_void, _id: *const ParamID, _idx: *mut i32) -> *mut c_void {
-    std::ptr::null_mut()
+unsafe extern "system" fn pc_count(this: *mut c_void) -> i32 {
+    (*(this as *mut ParamChanges)).queues.lock().unwrap().len() as i32
+}
+unsafe extern "system" fn pc_data(this: *mut c_void, i: i32) -> *mut c_void {
+    (*(this as *mut ParamChanges)).queues.lock().unwrap()
+        .get(i as usize).copied().unwrap_or(std::ptr::null_mut()) as *mut c_void
+}
+unsafe extern "system" fn pc_add(this: *mut c_void, id: *const ParamID, idx: *mut i32) -> *mut c_void {
+    if id.is_null() { return std::ptr::null_mut(); }
+    let changes = &*(this as *mut ParamChanges);
+    let mut queues = changes.queues.lock().unwrap();
+    if let Some((i, queue)) = queues.iter().enumerate().find(|(_, queue)| (*(**queue)).id == *id) {
+        if !idx.is_null() { *idx = i as i32; }
+        return *queue as *mut c_void;
+    }
+    let queue = ParamValueQueue::new(*id);
+    queues.push(queue);
+    if !idx.is_null() { *idx = queues.len() as i32 - 1; }
+    queue as *mut c_void
 }
 
 impl ParamChanges {
     pub fn new() -> *mut ParamChanges {
         Box::into_raw(Box::new(ParamChanges {
             hdr: Header { vtbl: &PARAM_CHANGES_VTBL as *const _ as *const c_void, refs: AtomicU32::new(1) },
+            queues: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// Replace all parameter queues with the changes for the next process block.
+    pub unsafe fn set_changes(&self, changes: &[(u32, u32, f64)], frames: usize) {
+        self.clear();
+        for &(id, sample_offset, value) in changes {
+            let mut queue_index = 0;
+            let queue = pc_add(self as *const _ as *mut c_void, &id, &mut queue_index);
+            if !queue.is_null() {
+                let offset = if frames == 0 { 0 } else { sample_offset.min(frames as u32 - 1) as i32 };
+                pvq_add(queue, offset, value, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub unsafe fn clear(&self) {
+        for queue in self.queues.lock().unwrap().drain(..) {
+            pvq_release(queue as *mut c_void);
+        }
+    }
+
+    pub unsafe fn free(this: *mut ParamChanges) {
+        pc_release(this as *mut c_void);
+    }
+}
+
+#[cfg(test)]
+mod param_changes_tests {
+    use super::*;
+
+    #[test]
+    fn groups_points_by_parameter_and_preserves_sample_offsets() {
+        unsafe {
+            let changes = ParamChanges::new();
+            (*changes).set_changes(&[(7, 3, 0.25), (9, 5, 0.75), (7, 99, 1.5)], 8);
+            assert_eq!(pc_count(changes as *mut c_void), 2);
+
+            let queue = pc_data(changes as *mut c_void, 0);
+            assert_eq!(pvq_id(queue), 7);
+            assert_eq!(pvq_count(queue), 2);
+            let (mut offset, mut value) = (0, 0.0);
+            assert_eq!(pvq_get(queue, 1, &mut offset, &mut value), K_RESULT_OK);
+            assert_eq!(offset, 7);
+            assert_eq!(value, 1.0);
+
+            (*changes).clear();
+            assert_eq!(pc_count(changes as *mut c_void), 0);
+            pc_release(changes as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn add_parameter_data_reuses_an_existing_queue() {
+        unsafe {
+            let changes = ParamChanges::new();
+            let id = 42;
+            let (mut first_index, mut second_index) = (-1, -1);
+            let first = pc_add(changes as *mut c_void, &id, &mut first_index);
+            let second = pc_add(changes as *mut c_void, &id, &mut second_index);
+            assert_eq!(first, second);
+            assert_eq!(first_index, 0);
+            assert_eq!(second_index, 0);
+            assert_eq!(pc_count(changes as *mut c_void), 1);
+            pc_release(changes as *mut c_void);
+        }
     }
 }
 
