@@ -360,6 +360,9 @@ export class Timeline {
       if (li >= 0 && li < this.app.project.tracks.length) {
         this.app.selectedTrackId = this.app.project.tracks[li].id;
       }
+      // clicking empty space moves the playhead (drag to scrub)
+      this.drag = 'scrub';
+      this.app.engine.setPlayhead(Math.max(0, this.app.snapBeat(this.xToBeat(x))));
       this.app.refresh();
     }
   }

@@ -54,6 +54,28 @@ const pr = page.locator('.panel-body > div').first().locator('canvas').last();
 await pr.click({ position: { x: 300, y: 120 } });
 await page.waitForTimeout(300);
 
+// seek: click empty timeline area moves the playhead (time display changes)
+const timeBefore = (await page.locator('.time-display').textContent()).trim();
+await tl.click({ position: { x: 700, y: 200 } }); // empty area below tracks? use lane area
+await page.waitForTimeout(200);
+const timeAfterTl = (await page.locator('.time-display').textContent()).trim();
+console.log(`seek timeline: ${timeBefore} -> ${timeAfterTl}`);
+if (timeAfterTl === timeBefore) { console.error('timeline seek failed'); process.exit(1); }
+
+// seek: piano roll ruler click moves the playhead too
+await pr.click({ position: { x: 500, y: 9 } });
+await page.waitForTimeout(200);
+const timeAfterPr = (await page.locator('.time-display').textContent()).trim();
+console.log(`seek pianoroll ruler: ${timeAfterTl} -> ${timeAfterPr}`);
+if (timeAfterPr === timeAfterTl) { console.error('piano roll seek failed'); process.exit(1); }
+
+// seek: arrow keys
+await page.keyboard.press('ArrowRight');
+await page.waitForTimeout(150);
+const timeAfterKey = (await page.locator('.time-display').textContent()).trim();
+console.log(`seek arrow: ${timeAfterPr} -> ${timeAfterKey}`);
+if (timeAfterKey === timeAfterPr) { console.error('arrow seek failed'); process.exit(1); }
+
 // press space: playback starts without exceptions
 await page.keyboard.press('Space');
 await page.waitForTimeout(800);

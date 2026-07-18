@@ -794,5 +794,15 @@ export class App {
       else this.deleteSelectedClips();
     }
     else if (e.key === 'Home') { this.engine.setPlayhead(0); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const step = e.shiftKey ? this.project.timeSigNum : (this.project.snap || 1);
+      const dir = e.key === 'ArrowRight' ? 1 : -1;
+      const cur = this.engine.playheadBeats();
+      const next = Math.max(0, Math.round((cur + dir * step) / step) * step);
+      this.engine.setPlayhead(next);
+      this.timeline.drawPlayhead();
+      if (this.bottomTab === 'piano') this.pianoRoll.drawPlayhead();
+    }
   }
 }

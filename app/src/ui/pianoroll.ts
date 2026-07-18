@@ -6,10 +6,11 @@ import { MidiClip, Note, uid } from '../model';
 const KEY_W = 64;
 const NOTE_H = 12;
 const VEL_H = 60;
+const RULER_H = 18;
 const PITCH_MAX = 108;
 const PITCH_MIN = 21;
 
-type Mode = 'none' | 'add' | 'move' | 'resize' | 'velocity' | 'erase';
+type Mode = 'none' | 'add' | 'move' | 'resize' | 'velocity' | 'erase' | 'seek';
 
 export class PianoRoll {
   private app: App;
@@ -69,8 +70,8 @@ export class PianoRoll {
 
   private beatToX(b: number) { return KEY_W + (b - this.scrollX) * this.pxPerBeat; }
   private xToBeat(x: number) { return this.scrollX + (x - KEY_W) / this.pxPerBeat; }
-  private pitchToY(p: number) { return (PITCH_MAX - p) * NOTE_H - this.scrollY; }
-  private yToPitch(y: number) { return PITCH_MAX - Math.floor((y + this.scrollY) / NOTE_H); }
+  private pitchToY(p: number) { return RULER_H + (PITCH_MAX - p) * NOTE_H - this.scrollY; }
+  private yToPitch(y: number) { return PITCH_MAX - Math.floor((y - RULER_H + this.scrollY) / NOTE_H); }
   private gridH() { return this.wrap.clientHeight - VEL_H; }
 
   draw() {
@@ -92,7 +93,7 @@ export class PianoRoll {
     // rows
     for (let pitch = PITCH_MIN; pitch <= PITCH_MAX; pitch++) {
       const y = this.pitchToY(pitch);
-      if (y + NOTE_H < 0 || y > gridH) continue;
+      if (y + NOTE_H < RULER_H || y > gridH) continue;
       const black = [1, 3, 6, 8, 10].includes(pitch % 12);
       c.fillStyle = black ? '#161920' : '#1a1e26';
       c.fillRect(KEY_W, y, W - KEY_W, NOTE_H);
@@ -111,13 +112,31 @@ export class PianoRoll {
       const isBeat = Math.abs(b - Math.round(b)) < 1e-9;
       const isBar = isBeat && Math.round(b) % p.timeSigNum === 0;
       c.strokeStyle = isBar ? '#39404f' : isBeat ? '#252a34' : '#1d2129';
-      c.beginPath(); c.moveTo(x, 0); c.lineTo(x, gridH); c.stroke();
+      c.beginPath(); c.moveTo(x, RULER_H); c.lineTo(x, gridH); c.stroke();
     }
     // clip bounds
     const cx0 = this.beatToX(0), cx1 = this.beatToX(clip.length);
     c.fillStyle = 'rgba(0,0,0,0.35)';
-    if (cx0 > KEY_W) c.fillRect(KEY_W, 0, cx0 - KEY_W, gridH);
-    if (cx1 < W) c.fillRect(cx1, 0, W - cx1, gridH);
+    if (cx0 > KEY_W) c.fillRect(KEY_W, RULER_H, cx0 - KEY_W, gridH - RULER_H);
+    if (cx1 < W) c.fillRect(cx1, RULER_H, W - cx1, gridH - RULER_H);
+
+    // time ruler (click/drag to move the playhead)
+    c.fillStyle = '#101216'; c.fillRect(KEY_W, 0, W - KEY_W, RULER_H);
+    c.font = '9px Consolas, monospace';
+    for (let b = Math.ceil(this.scrollX - 1e-9); b <= this.xToBeat(W); b++) {
+      const x = this.beatToX(b);
+      if (x < KEY_W) continue;
+      const absBeat = clip.start + b;
+      const isBar = ((absBeat % p.timeSigNum) + p.timeSigNum) % p.timeSigNum === 0;
+      c.strokeStyle = isBar ? '#4a5163' : '#2a2f3a';
+      c.beginPath(); c.moveTo(x, isBar ? 6 : 12); c.lineTo(x, RULER_H); c.stroke();
+      if (isBar) {
+        c.fillStyle = '#7d8494';
+        c.fillText(String(Math.round(absBeat / p.timeSigNum) + 1), x + 3, 9);
+      }
+    }
+    c.strokeStyle = '#0a0b0e';
+    c.beginPath(); c.moveTo(KEY_W, RULER_H); c.lineTo(W, RULER_H); c.stroke();
 
     // notes
     for (const n of clip.notes) {
@@ -150,7 +169,7 @@ export class PianoRoll {
     c.fillStyle = '#1e2129'; c.fillRect(0, 0, KEY_W, gridH);
     for (let pitch = PITCH_MIN; pitch <= PITCH_MAX; pitch++) {
       const y = this.pitchToY(pitch);
-      if (y + NOTE_H < 0 || y > gridH) continue;
+      if (y + NOTE_H < RULER_H || y > gridH) continue;
       const black = [1, 3, 6, 8, 10].includes(pitch % 12);
       c.fillStyle = pitch === this.previewPitch ? '#4f9cf0' : black ? '#232630' : '#d6dae2';
       c.fillRect(0, y + 1, black ? KEY_W * 0.6 : KEY_W - 4, NOTE_H - 1);
@@ -176,7 +195,16 @@ export class PianoRoll {
     if (x >= KEY_W && x <= W) {
       c.strokeStyle = '#e0a34a';
       c.beginPath(); c.moveTo(x, 0); c.lineTo(x, this.gridH()); c.stroke();
+      c.fillStyle = '#e0a34a';
+      c.beginPath(); c.moveTo(x - 5, 0); c.lineTo(x + 5, 0); c.lineTo(x, 8); c.closePath(); c.fill();
     }
+  }
+
+  private seekTo(x: number) {
+    const ctx = this.clip(); if (!ctx) return;
+    const abs = Math.max(0, this.app.snapBeat(ctx.clip.start + this.xToBeat(x)));
+    this.app.engine.setPlayhead(abs);
+    this.draw();
   }
 
   private noteAt(x: number, y: number, clip: MidiClip): Note | null {
@@ -207,8 +235,14 @@ export class PianoRoll {
     this.ov.setPointerCapture(e.pointerId);
     this.dragStartX = x; this.dragStartY = y;
 
+    // time ruler: move playhead
+    if (y < RULER_H && x >= KEY_W) {
+      this.mode = 'seek';
+      this.seekTo(x);
+      return;
+    }
     // key preview
-    if (x < KEY_W && y < this.gridH()) {
+    if (x < KEY_W && y >= RULER_H && y < this.gridH()) {
       this.previewPitch = this.yToPitch(y);
       this.app.engine.noteOn(track, this.previewPitch);
       this.mode = 'none';
@@ -271,6 +305,7 @@ export class PianoRoll {
     const { clip, track } = ctx;
     const { x, y } = this.pos(e);
 
+    if (this.mode === 'seek') { this.seekTo(x); return; }
     if (this.mode === 'velocity') { this.applyVelocity(x, y, clip); return; }
     if (this.mode === 'erase') {
       const hit = this.noteAt(x, y, clip);
