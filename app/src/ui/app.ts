@@ -2,7 +2,7 @@
 
 import {
   Project, Track, Clip, MidiClip, AudioClip, defaultProject, defaultTrack, uid,
-  serializeProject, deserializeProject, secondsToBeats, beatsToSeconds, AudioFileMeta,
+  serializeProject, deserializeProject, beatsToSeconds, AudioFileMeta, parseVstAutoParam,
 } from '../model';
 import { Engine } from '../audio/engine';
 import { renderProject, renderStems } from '../audio/render';
@@ -14,12 +14,15 @@ import { Timeline } from './timeline';
 import { PianoRoll } from './pianoroll';
 import { Mixer } from './mixer';
 import { AutomationEditor } from './automation';
+import { localizeElement, t as tr } from '../i18n';
+import { createPreferencesControls } from './help';
 
 export class App {
   project: Project;
   engine: Engine;
   bridge = new BridgeClient();
   bridgeNodes = new Map<string, BridgeTrackNode>();
+  araNodes = new Map<string, BridgeTrackNode>();
   araInstances = new Map<string, number>(); // trackId -> ARA instance
   araSyncedTracks = new Set<string>();
 
@@ -58,6 +61,7 @@ export class App {
     setInterval(() => { if (this.dirty) void this.saveProject(true); }, 20000);
     requestAnimationFrame(() => this.animate());
     addEventListener('keydown', (e) => this.onKey(e));
+    addEventListener('wave-daw:language-change', () => this.refresh());
     addEventListener('beforeunload', (e) => { if (this.dirty) { e.preventDefault(); } });
   }
 
@@ -66,6 +70,10 @@ export class App {
       createBridgeNode: (t) => this.createBridgeNodeFor(t),
       sendBridgeNote: (t, on, pitch, vel, time) => {
         this.bridgeNodes.get(t.id)?.noteEvent(on, pitch, vel, time);
+      },
+      sendBridgeParam: (t, slotId, parameterId, value, time) => {
+        const index = t.bridgeSlots.findIndex(s => s.id === slotId);
+        if (index >= 0) this.bridgeNodes.get(t.id)?.parameterEvent(index, parameterId, value, time);
       },
       onStop: () => this.updateTransportUi(),
     });
@@ -77,7 +85,7 @@ export class App {
     const tb = el('div', 'toolbar');
 
     // project menu
-    tb.append(btn('☰ Project', (e) => this.projectMenu(e)));
+    tb.append(localizeElement(btn(tr('app.project'), (e) => this.projectMenu(e)), 'app.project'));
     tb.append(el('div', 'sep'));
 
     // transport
@@ -96,37 +104,37 @@ export class App {
       const v = Math.max(20, Math.min(300, Number(bpmIn.value) || 120));
       this.pushUndo(); this.project.bpm = v; this.engine.applyAllMix(); this.markDirty(); this.refresh();
     });
-    const bpmGroup = el('div', 'tb-group'); bpmGroup.append(el('span', '', 'BPM'), bpmIn);
+    const bpmGroup = el('div', 'tb-group'); bpmGroup.append(localizeElement(el('span'), 'app.bpm'), bpmIn);
     tb.append(bpmGroup);
 
     const snapSel = el('select') as HTMLSelectElement;
     for (const [label, v] of [['1/1', 1], ['1/2', 0.5], ['1/4', 0.25], ['1/8', 0.125], ['1/16', 0.0625], ['Off', 0]] as const) {
-      const o = el('option', '', 'Snap ' + label) as HTMLOptionElement; o.value = String(v); snapSel.append(o);
+      const o = localizeElement(el('option') as HTMLOptionElement, 'app.snap', { value: label }); o.value = String(v); snapSel.append(o);
     }
     snapSel.value = String(this.project.snap);
     snapSel.addEventListener('change', () => { this.project.snap = Number(snapSel.value); });
     tb.append(snapSel);
 
-    const loopBtn = btn('Loop', () => { this.project.loopEnabled = !this.project.loopEnabled; loopBtn.classList.toggle('active', this.project.loopEnabled); this.markDirty(); });
+    const loopBtn = localizeElement(btn(tr('app.loop'), () => { this.project.loopEnabled = !this.project.loopEnabled; loopBtn.classList.toggle('active', this.project.loopEnabled); this.markDirty(); }), 'app.loop');
     loopBtn.classList.toggle('active', this.project.loopEnabled);
-    const metBtn = btn('Click', () => { this.engine.metronome = !this.engine.metronome; metBtn.classList.toggle('active', this.engine.metronome); });
+    const metBtn = localizeElement(btn(tr('app.click'), () => { this.engine.metronome = !this.engine.metronome; metBtn.classList.toggle('active', this.engine.metronome); }), 'app.click');
     tb.append(loopBtn, metBtn);
     tb.append(el('div', 'sep'));
 
-    tb.append(btn('+ Synth Track', () => this.addTrack('midi')));
-    tb.append(btn('+ Audio Track', () => this.addTrack('audio')));
-    tb.append(btn('Import Audio', () => this.importAudioDialog()));
+    tb.append(localizeElement(btn(tr('app.addSynth'), () => this.addTrack('midi')), 'app.addSynth'));
+    tb.append(localizeElement(btn(tr('app.addAudio'), () => this.addTrack('audio')), 'app.addAudio'));
+    tb.append(localizeElement(btn(tr('app.importAudio'), () => this.importAudioDialog()), 'app.importAudio'));
     tb.append(el('div', 'sep'));
-    tb.append(btn('Export ▾', (e) => this.exportMenu(e)));
+    tb.append(localizeElement(btn(tr('app.export'), (e) => this.exportMenu(e)), 'app.export'));
 
     const spacer = el('div'); spacer.style.flex = '1'; tb.append(spacer);
 
     // bridge status
     this.bridgeDot = el('span', 'bridge-dot');
-    this.bridgeLabel = el('span', '', 'Bridge');
+    this.bridgeLabel = localizeElement(el('span'), 'app.bridge');
     const bridgeBtn = btn('', () => this.bridgeMenu());
     bridgeBtn.append(this.bridgeDot, this.bridgeLabel);
-    tb.append(bridgeBtn);
+    tb.append(bridgeBtn, createPreferencesControls());
 
     // main area
     const main = el('div', 'main');
@@ -136,8 +144,8 @@ export class App {
     const body = el('div', 'panel-body');
 
     this.tabBtns = {};
-    for (const [id, label] of [['piano', 'Piano Roll'], ['mixer', 'Mixer'], ['automation', 'Automation']] as const) {
-      const b = btn(label, () => this.setTab(id));
+    for (const [id, label] of [['piano', 'app.pianoRoll'], ['mixer', 'app.mixer'], ['automation', 'app.automation']] as const) {
+      const b = localizeElement(btn(tr(label), () => this.setTab(id)), label);
       this.tabBtns[id] = b;
       tabs.append(b);
     }
@@ -148,9 +156,9 @@ export class App {
     main.append(tlWrap, bottom);
 
     const status = el('div', 'statusbar');
-    this.statusMsg = el('span', '', 'Ready');
+    this.statusMsg = localizeElement(el('span'), 'app.ready');
     const spacer2 = el('span', 'spacer');
-    const hint = el('span', '', 'Space: play · Ctrl+Z: undo · Ctrl+S: save · Del: delete · Dbl-click: edit clip');
+    const hint = localizeElement(el('span'), 'app.shortHint');
     status.append(this.statusMsg, spacer2, hint);
 
     this.root.append(tb, main, status);
@@ -191,7 +199,7 @@ export class App {
     if (this.engine.recording) {
       const rec = this.engine.stopRecording();
       this.updateTransportUi();
-      if (!rec) { toast('録音データがありません', true); return; }
+      if (!rec) { toast(tr('toast.noRecording'), true); return; }
       const armed = this.project.tracks.find(t => t.kind === 'audio' && t.armed) ?? this.armFirstAudioTrack();
       if (!armed) return;
       this.pushUndo();
@@ -204,17 +212,17 @@ export class App {
       };
       armed.clips.push(clip);
       this.markDirty(); this.refresh();
-      toast('録音を配置しました: ' + armed.name);
+      toast(tr('toast.recordingPlaced', { name: armed.name }));
     } else {
       const armed = this.project.tracks.find(t => t.kind === 'audio' && t.armed) ?? this.armFirstAudioTrack();
-      if (!armed) { toast('オーディオトラックがありません', true); return; }
+      if (!armed) { toast(tr('toast.noAudioTrack'), true); return; }
       try {
         await this.engine.startRecording(armed);
         if (!this.engine.playing) void this.engine.play(this.engine.playheadBeats());
         this.updateTransportUi();
-        this.status('Recording...');
+        this.status(tr('status.recording'));
       } catch (err) {
-        toast('マイクにアクセスできません: ' + (err as Error).message, true);
+        toast(tr('toast.micFailed', { error: (err as Error).message }), true);
       }
     }
   }
@@ -393,9 +401,9 @@ export class App {
       };
       target.clips.push(clip);
       this.markDirty(); this.refresh();
-      toast(`読み込み完了: ${file.name}`);
+      toast(tr('toast.importComplete', { name: file.name }));
     } catch (err) {
-      toast('読み込み失敗: ' + (err as Error).message, true);
+      toast(tr('toast.importFailed', { error: (err as Error).message }), true);
     }
   }
 
@@ -407,24 +415,26 @@ export class App {
 
   async saveProject(auto = false) {
     try {
+      if (this.bridge.connected) await this.captureBridgeStates();
       await db.saveProjectRecord(this.project);
       this.dirty = false;
-      if (!auto) toast('保存しました: ' + this.project.name);
-      this.status('Saved ' + new Date().toLocaleTimeString());
+      if (!auto) toast(tr('toast.saved', { name: this.project.name }));
+      this.status(tr('status.saved', { time: new Date().toLocaleTimeString() }));
     } catch (err) {
-      if (!auto) toast('保存失敗: ' + (err as Error).message, true);
+      if (!auto) toast(tr('toast.saveFailed', { error: (err as Error).message }), true);
     }
   }
 
   async loadProjectById(id: string) {
     const p = await db.loadProjectRecord(id);
-    if (!p) { toast('プロジェクトが見つかりません', true); return; }
+    if (!p) { toast(tr('toast.projectMissing'), true); return; }
     await this.switchProject(p, false);
   }
 
   private async switchProject(p: Project, isNew: boolean) {
     this.engine.stop();
-    for (const [tid] of this.bridgeNodes) await this.teardownBridgeForTrack(tid);
+    const externalTrackIds = new Set([...this.bridgeNodes.keys(), ...this.araNodes.keys()]);
+    for (const tid of externalTrackIds) await this.teardownBridgeForTrack(tid);
     this.project = p;
     this.engine.project = p;
     this.engine.buffers.clear();
@@ -448,33 +458,33 @@ export class App {
     this.timeline.invalidatePeaks(null);
     this.dirty = false;
     this.refresh();
-    toast('プロジェクト: ' + p.name);
+    toast(tr('toast.projectOpened', { name: p.name }));
   }
 
   projectMenu(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     contextMenu(r.left, r.bottom + 2, [
-      ['New Project', () => void this.switchProject(defaultProject(), true)],
-      ['Open…', () => this.openDialog()],
-      ['Save (Ctrl+S)', () => void this.saveProject()],
-      ['Rename…', () => this.renameDialog()],
+      [tr('project.new'), () => void this.switchProject(defaultProject(), true)],
+      [tr('project.open'), () => this.openDialog()],
+      [tr('project.save'), () => void this.saveProject()],
+      [tr('project.rename'), () => this.renameDialog()],
       'sep',
-      ['Export Project File (.wdaw)', () => void this.exportProjectFile()],
-      ['Import Project File…', () => this.importProjectFile()],
+      [tr('project.exportFile'), () => void this.exportProjectFile()],
+      [tr('project.importFile'), () => this.importProjectFile()],
     ]);
   }
 
   private renameDialog() {
-    modal('Rename Project', (body, close) => {
+    modal(tr('project.renameTitle'), (body, close) => {
       const inp = el('input') as HTMLInputElement; inp.type = 'text'; inp.value = this.project.name;
-      body.append(inp, btn('OK', () => { this.project.name = inp.value || 'Untitled'; this.markDirty(); close(); }));
+      body.append(inp, btn(tr('common.ok'), () => { this.project.name = inp.value || tr('project.untitled'); this.markDirty(); close(); }));
     });
   }
 
   private openDialog() {
-    modal('Open Project', async (body, close) => {
+    modal(tr('project.openTitle'), async (body, close) => {
       const items = await db.listProjects();
-      if (!items.length) { body.append(el('div', '', '保存済みプロジェクトはありません')); return; }
+      if (!items.length) { body.append(el('div', '', tr('project.empty'))); return; }
       for (const it of items) {
         const row = el('div', 'list-item');
         row.append(el('span', '', it.name), el('span', 'dim', new Date(it.modified).toLocaleString()));
@@ -488,6 +498,7 @@ export class App {
 
   // .wdaw container: "WDAW1" magic + u32 jsonLen + json + PCM blocks
   async exportProjectFile() {
+    if (this.bridge.connected) await this.captureBridgeStates();
     const enc = new TextEncoder();
     const pcmBlocks: { id: string; channels: Float32Array[] }[] = [];
     for (const meta of this.project.audioFiles) {
@@ -544,7 +555,7 @@ export class App {
         await db.saveProjectRecord(p);
         await this.switchProject(p, false);
       } catch (err) {
-        toast('インポート失敗: ' + (err as Error).message, true);
+        toast(tr('toast.importFailed', { error: (err as Error).message }), true);
       }
     });
   }
@@ -554,28 +565,30 @@ export class App {
   exportMenu(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     contextMenu(r.left, r.bottom + 2, [
-      ['Export WAV (Master)', () => void this.exportWav(false)],
-      ['Export Stems (per track)', () => void this.exportWav(true)],
+      [tr('export.master'), () => void this.exportWav(false)],
+      [tr('export.stems'), () => void this.exportWav(true)],
     ]);
   }
 
   private bridgeBaker() {
     if (!this.bridge.connected) return null;
     return async (inp: import('../audio/render').BridgeBakeInput): Promise<[Float32Array, Float32Array]> => {
-      const slot = inp.track.bridgeSlot!;
       // capture current live state so the bake matches what you hear
       const live = this.bridgeNodes.get(inp.track.id);
       if (live) {
-        try { slot.state = (await this.bridge.getState(live.instance)).state; } catch { /* keep old */ }
+        try {
+          const { states } = await this.bridge.getChainState(live.instance);
+          states.forEach((state, index) => { if (state && inp.track.bridgeSlots[index]) inp.track.bridgeSlots[index].state = state; });
+        } catch { /* keep saved states */ }
       }
-      return bridgeBake(this.bridge, slot.pluginId, slot.state, inp.sampleRate, inp.input, inp.notes);
+      return bridgeBake(this.bridge, inp.track.bridgeSlots, inp.sampleRate, inp.input, inp.notes, inp.parameterEvents);
     };
   }
 
   async exportWav(stems: boolean) {
     try {
-      this.status('Rendering...');
-      toast(stems ? 'ステムを書き出し中…' : 'WAVを書き出し中…');
+      this.status(tr('status.rendering'));
+      toast(stems ? tr('toast.exportingStems') : tr('toast.exportingWav'));
       const baker = this.bridgeBaker();
       if (!stems) {
         const buf = await renderProject(this.project, this.engine.buffers, { bridgeBaker: baker });
@@ -589,11 +602,11 @@ export class App {
           await new Promise(res => setTimeout(res, 400));
         }
       }
-      this.status('Export done');
-      toast('書き出し完了');
+      this.status(tr('status.exportDone'));
+      toast(tr('toast.exportComplete'));
     } catch (err) {
-      toast('書き出し失敗: ' + (err as Error).message, true);
-      this.status('Export failed');
+      toast(tr('toast.exportFailed', { error: (err as Error).message }), true);
+      this.status(tr('status.exportFailed'));
     }
   }
 
@@ -601,31 +614,31 @@ export class App {
 
   private updateBridgeUi() {
     this.bridgeDot.className = 'bridge-dot ' + this.bridge.status;
-    this.bridgeLabel.textContent = this.bridge.connected ? 'Bridge ✓' : 'Bridge';
+    localizeElement(this.bridgeLabel, this.bridge.connected ? 'app.bridgeConnected' : 'app.bridge');
     if (this.bridge.connected) {
       void this.restoreBridgePlugins();
-      toast('Bridge に接続しました — VST3/ARA が使用可能です');
+      toast(tr('toast.bridgeConnected'));
     }
     this.mixer.rebuild();
   }
 
   bridgeMenu() {
     if (!this.bridge.connected) {
-      modal('WaveDAW Bridge', (body) => {
-        body.append(el('div', '', 'ネイティブ VST3 / ARA2 プラグインを使うには、Windows 用の WaveDAW Bridge を起動してください。'));
-        const p = el('div', '', 'bridge/ ディレクトリで cargo run --release を実行するか、wave-bridge.exe を起動します。接続先: ws://127.0.0.1:17890');
+      modal(tr('bridge.title'), (body) => {
+        body.append(el('div', '', tr('bridge.instructions')));
+        const p = el('div', '', tr('bridge.runInstructions'));
         p.style.marginTop = '8px'; p.style.color = '#7d8494';
         body.append(p);
-        const p2 = el('div', '', 'Chrome/Edge では「ローカルネットワークへのアクセス」の許可を求められます。「許可」を選択してください。ブロックした場合はアドレスバー左の設定から変更できます。');
+        const p2 = el('div', '', tr('bridge.localNetwork'));
         p2.style.marginTop = '8px'; p2.style.color = '#7d8494';
         body.append(p2);
-        body.append(btn('再接続', () => this.bridge.connect()));
+        body.append(btn(tr('common.reconnect'), () => this.bridge.connect()));
       });
     } else {
-      modal('Bridge Plugins', async (body) => {
+      modal(tr('bridge.pluginsTitle'), async (body) => {
         try {
           const plugins = await this.bridge.listPlugins();
-          const rescan = btn('Rescan', async () => { await this.bridge.listPlugins(true); toast('再スキャンしました'); });
+          const rescan = btn(tr('common.rescan'), async () => { await this.bridge.listPlugins(true); toast(tr('toast.rescanned')); });
           body.append(rescan);
           for (const p of plugins) {
             const row = el('div', 'list-item');
@@ -637,61 +650,122 @@ export class App {
     }
   }
 
-  /** Called by engine during rebuildTracks for tracks with a bridgeSlot. */
-  private createBridgeNodeFor(t: Track): AudioNode | null {
-    return this.bridgeNodes.get(t.id)?.node ?? null;
+  /** Route ARA playback through the VST chain when both are present. */
+  private createBridgeNodeFor(t: Track): AudioNode | { input: AudioNode; output: AudioNode } | null {
+    const vst = this.bridgeNodes.get(t.id)?.node;
+    const ara = this.araNodes.get(t.id)?.node;
+    try { vst?.disconnect(); } catch { /* not connected */ }
+    try { ara?.disconnect(); } catch { /* not connected */ }
+    if (ara && vst) { ara.connect(vst); return { input: ara, output: vst }; }
+    return vst ?? ara ?? null;
   }
 
-  async attachBridgePlugin(t: Track, plugin: BridgePluginInfo, kind: 'instrument' | 'fx') {
-    if (!this.bridge.connected) { toast('Bridge 未接続です', true); return; }
+  private async startBridgeChain(t: Track): Promise<void> {
+    if (!t.bridgeSlots.length) return;
+    await this.engine.ctx.audioWorklet.addModule(new URL('../worklets/io-worklet.js', import.meta.url));
+    const info = await this.bridge.createChain(t.bridgeSlots.map(s => s.pluginId), this.engine.ctx.sampleRate);
     try {
-      await this.engine.ctx.audioWorklet.addModule(new URL('../worklets/io-worklet.js', import.meta.url));
-      await this.teardownBridgeForTrack(t.id);
-      const info = await this.bridge.createInstance(plugin.id, this.engine.ctx.sampleRate);
+      if (t.bridgeSlots.some(s => !!s.state)) await this.bridge.setChainState(info.instance, t.bridgeSlots.map(s => s.state));
+      for (let i = 0; i < t.bridgeSlots.length; i++) {
+        if (t.bridgeSlots[i].bypass) await this.bridge.setPluginBypass(info.instance, i, true);
+        t.bridgeSlots[i].parameters = await this.bridge.getParameters(info.instance, i);
+      }
       const node = new BridgeTrackNode(this.engine.ctx, this.bridge, info.instance);
       node.getTransport = () => [this.engine.playing, this.engine.playheadBeats() * (60 / this.project.bpm) * this.engine.ctx.sampleRate];
       this.bridgeNodes.set(t.id, node);
-      this.pushUndo();
-      t.bridgeSlot = { id: uid(), pluginId: plugin.id, name: plugin.name, kind, bypass: false };
-      if (t.bridgeSlot.state) await this.bridge.setState(info.instance, t.bridgeSlot.state);
-      this.engine.rebuildTracks();
-      this.markDirty(); this.refresh();
-      toast(`${plugin.name} を ${t.name} に挿入しました`);
-    } catch (err) {
-      toast('プラグイン挿入失敗: ' + (err as Error).message, true);
+    } catch (error) {
+      try { await this.bridge.destroyInstance(info.instance); } catch { /* noop */ }
+      throw error;
     }
   }
 
-  async detachBridgePlugin(t: Track) {
-    this.pushUndo();
-    await this.teardownBridgeForTrack(t.id);
-    t.bridgeSlot = null;
+  private async captureVstStates(t: Track): Promise<void> {
+    const node = this.bridgeNodes.get(t.id); if (!node) return;
+    try {
+      const { states } = await this.bridge.getChainState(node.instance);
+      states.forEach((state, index) => { if (state && t.bridgeSlots[index]) t.bridgeSlots[index].state = state; });
+    } catch { /* keep last saved states */ }
+  }
+
+  private async rebuildBridgeChain(t: Track): Promise<void> {
+    await this.teardownVstForTrack(t.id);
+    if (t.bridgeSlots.length) await this.startBridgeChain(t);
     this.engine.rebuildTracks();
+  }
+
+  async attachBridgePlugin(t: Track, plugin: BridgePluginInfo, kind: 'instrument' | 'fx') {
+    if (!this.bridge.connected) { toast(tr('toast.bridgeDisconnected'), true); return; }
+    if (kind === 'instrument' && t.bridgeSlots.length) { toast(tr('toast.instrumentFirst'), true); return; }
+    let previous = t.bridgeSlots.map(s => ({ ...s, parameters: s.parameters?.map(p => ({ ...p })) }));
+    try {
+      await this.captureVstStates(t);
+      previous = t.bridgeSlots.map(s => ({ ...s, parameters: s.parameters?.map(p => ({ ...p })) }));
+      this.pushUndo();
+      t.bridgeSlots.push({ id: uid(), pluginId: plugin.id, name: plugin.name, kind, bypass: false });
+      await this.rebuildBridgeChain(t);
+      this.markDirty(); this.refresh();
+      toast(tr('toast.pluginInserted', { plugin: plugin.name, track: t.name }));
+    } catch (err) {
+      t.bridgeSlots = previous;
+      try { await this.rebuildBridgeChain(t); } catch { /* original chain may also be unavailable */ }
+      toast(tr('toast.pluginInsertFailed', { error: (err as Error).message }), true);
+    }
+  }
+
+  async detachBridgePlugin(t: Track, slotId?: string) {
+    await this.captureVstStates(t);
+    this.pushUndo();
+    const removeId = slotId ?? t.bridgeSlots[0]?.id;
+    t.bridgeSlots = t.bridgeSlots.filter(s => s.id !== removeId);
+    t.automation = t.automation.filter(l => parseVstAutoParam(l.param)?.slotId !== removeId);
+    await this.rebuildBridgeChain(t);
     this.markDirty(); this.refresh();
   }
 
+  async moveBridgePlugin(t: Track, slotId: string, delta: -1 | 1) {
+    const from = t.bridgeSlots.findIndex(s => s.id === slotId); if (from < 0) return;
+    const to = Math.max(0, Math.min(t.bridgeSlots.length - 1, from + delta)); if (to === from) return;
+    if (t.bridgeSlots[from].kind === 'instrument' && to !== 0) return;
+    if (t.bridgeSlots[to].kind === 'instrument' && from !== 0) return;
+    await this.captureVstStates(t); this.pushUndo();
+    const [slot] = t.bridgeSlots.splice(from, 1); t.bridgeSlots.splice(to, 0, slot);
+    await this.rebuildBridgeChain(t); this.markDirty(); this.refresh();
+  }
+
+  async setBridgePluginBypass(t: Track, slotId: string, bypass: boolean) {
+    const index = t.bridgeSlots.findIndex(s => s.id === slotId); if (index < 0) return;
+    const previous = t.bridgeSlots[index].bypass;
+    t.bridgeSlots[index].bypass = bypass;
+    const node = this.bridgeNodes.get(t.id);
+    try { if (node) await this.bridge.setPluginBypass(node.instance, index, bypass); }
+    catch (error) { t.bridgeSlots[index].bypass = previous; toast(String(error), true); }
+    this.markDirty(); this.refresh();
+  }
+
+  private async teardownVstForTrack(trackId: string) {
+    const node = this.bridgeNodes.get(trackId); if (!node) return;
+    node.dispose(); this.bridgeNodes.delete(trackId);
+    try { await this.bridge.destroyInstance(node.instance); } catch { /* bridge gone */ }
+  }
+
+  private async teardownAraForTrack(trackId: string) {
+    const node = this.araNodes.get(trackId);
+    if (node) { node.dispose(); this.araNodes.delete(trackId); }
+    const instance = this.araInstances.get(trackId);
+    if (instance === undefined) return;
+    this.araInstances.delete(trackId); this.araSyncedTracks.delete(trackId);
+    try { await this.bridge.destroyInstance(instance); } catch { /* bridge gone */ }
+  }
+
   private async teardownBridgeForTrack(trackId: string) {
-    const node = this.bridgeNodes.get(trackId);
-    if (node) {
-      node.dispose();
-      this.bridgeNodes.delete(trackId);
-      try { await this.bridge.destroyInstance(node.instance); } catch { /* bridge gone */ }
-    }
-    const araInst = this.araInstances.get(trackId);
-    if (araInst !== undefined) {
-      this.araInstances.delete(trackId);
-      this.araSyncedTracks.delete(trackId);
-      try { await this.bridge.destroyInstance(araInst); } catch { /* noop */ }
-    }
+    await this.teardownVstForTrack(trackId);
+    await this.teardownAraForTrack(trackId);
   }
 
   /** Save plugin states into the project (called before project save). */
   async captureBridgeStates() {
     for (const t of this.project.tracks) {
-      const node = this.bridgeNodes.get(t.id);
-      if (node && t.bridgeSlot) {
-        try { t.bridgeSlot.state = (await this.bridge.getState(node.instance)).state; } catch { /* noop */ }
-      }
+      await this.captureVstStates(t);
       const araInst = this.araInstances.get(t.id);
       if (araInst !== undefined && t.araSlot) {
         try { t.araSlot.archive = (await this.bridge.araArchive(araInst)).archive; } catch { /* noop */ }
@@ -702,31 +776,21 @@ export class App {
   /** Recreate bridge instances after connect / project load. */
   async restoreBridgePlugins() {
     for (const t of this.project.tracks) {
-      if (t.bridgeSlot && !this.bridgeNodes.has(t.id)) {
-        try {
-          await this.engine.ctx.audioWorklet.addModule(new URL('../worklets/io-worklet.js', import.meta.url));
-          const info = await this.bridge.createInstance(t.bridgeSlot.pluginId, this.engine.ctx.sampleRate);
-          if (t.bridgeSlot.state) await this.bridge.setState(info.instance, t.bridgeSlot.state);
-          const node = new BridgeTrackNode(this.engine.ctx, this.bridge, info.instance);
-          node.getTransport = () => [this.engine.playing, this.engine.playheadBeats() * (60 / this.project.bpm) * this.engine.ctx.sampleRate];
-          this.bridgeNodes.set(t.id, node);
-        } catch (err) {
-          toast(`${t.bridgeSlot.name} を復元できません: ${(err as Error).message}`, true);
-        }
+      if (t.bridgeSlots.length && !this.bridgeNodes.has(t.id)) {
+        try { await this.startBridgeChain(t); }
+        catch (err) { toast(tr('toast.pluginRestoreFailed', { plugin: t.bridgeSlots.map(s => s.name).join(' → '), error: (err as Error).message }), true); }
       }
       if (t.araSlot && !this.araInstances.has(t.id)) {
-        try { await this.setupAraForTrack(t, t.araSlot.pluginId, t.araSlot.archive); } catch (err) {
-          toast(`ARA 復元失敗: ${(err as Error).message}`, true);
-        }
+        try { await this.setupAraForTrack(t, t.araSlot.pluginId, t.araSlot.archive); }
+        catch (err) { toast(tr('toast.araRestoreFailed', { error: (err as Error).message }), true); }
       }
     }
-    this.engine.rebuildTracks();
-    this.mixer.rebuild();
+    this.engine.rebuildTracks(); this.mixer.rebuild(); this.automation.draw();
   }
 
   /** Attach an ARA plugin to an audio track: upload sources, place regions, stream playback. */
   async setupAraForTrack(t: Track, pluginId: string, archive?: string) {
-    if (!this.bridge.connected) { toast('Bridge 未接続です', true); return; }
+    if (!this.bridge.connected) { toast(tr('toast.bridgeDisconnected'), true); return; }
     await this.engine.ctx.audioWorklet.addModule(new URL('../worklets/io-worklet.js', import.meta.url));
     const sr = this.engine.ctx.sampleRate;
     const info = await this.bridge.araCreate(pluginId, sr);
@@ -745,7 +809,7 @@ export class App {
     // playback node (region audio comes from the plugin, so mute web-side clip playback)
     const node = new BridgeTrackNode(this.engine.ctx, this.bridge, info.instance);
     node.getTransport = () => [this.engine.playing, this.engine.playheadBeats() * (60 / this.project.bpm) * sr];
-    this.bridgeNodes.set(t.id, node);
+    this.araNodes.set(t.id, node);
     if (!t.araSlot) {
       this.pushUndo();
       const plugins = await this.bridge.listPlugins();
@@ -756,7 +820,7 @@ export class App {
     const n = this.engine.tracks.get(t.id);
     if (n) n.clipBus.gain.value = 0; // ARA renders the clips; keep bus silent
     this.markDirty(); this.refresh();
-    toast(`ARA: ${t.araSlot.name} が ${t.name} を参照しています`);
+    toast(tr('toast.araAttached', { plugin: t.araSlot.name, track: t.name }));
   }
 
   async syncAraRegions(t: Track) {
@@ -772,7 +836,7 @@ export class App {
 
   async detachAra(t: Track) {
     this.pushUndo();
-    await this.teardownBridgeForTrack(t.id);
+    await this.teardownAraForTrack(t.id);
     t.araSlot = null;
     this.engine.rebuildTracks();
     this.markDirty(); this.refresh();
@@ -787,7 +851,7 @@ export class App {
     else if (e.ctrlKey && (e.key === 'y' || (e.shiftKey && e.key === 'Z'))) { e.preventDefault(); this.redo(); }
     else if (e.ctrlKey && e.key === 's') {
       e.preventDefault();
-      void this.captureBridgeStates().then(() => this.saveProject());
+      void this.saveProject();
     }
     else if (e.key === 'Delete' || e.key === 'Backspace') {
       if (this.bottomTab === 'piano') this.pianoRoll.deleteSelected();

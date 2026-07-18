@@ -7,6 +7,8 @@
 //      f32*frames L, f32*frames R
 //  2 = process response: u8 op, u8 pad, u16 pad, u32 instance, u32 seq, u32 frames, f32 L..., f32 R...
 //  3 = ARA source upload chunk: u8 op, u8 ch, u16 pad, u32 instance, u32 sourceIdx, u32 startFrame, u32 frames, f32...
+//  4 = parameterized process request: op1 bytes 0..23, u16 numParams, u16 pad,
+//      MIDI records, numParams*{u16 pluginIndex,u16 pad,u32 off,u32 paramId,f64 normalized}, audio L/R
 
 export interface BridgePluginInfo {
   id: string;
@@ -19,6 +21,25 @@ export interface BridgePluginInfo {
 }
 
 export interface BridgeInstanceInfo { instance: number; hasEditor: boolean; }
+export interface BridgeChainInfo {
+  instance: number;
+  latency: number;
+  plugins: { index: number; latency: number; hasEditor: boolean }[];
+}
+export interface BridgeParameterInfo {
+  id: number;
+  title: string;
+  units: string;
+  defaultNormalized: number;
+  stepCount: number;
+  flags: number;
+}
+export interface BridgeParameterEvent {
+  off: number;
+  pluginIndex: number;
+  paramId: number;
+  value: number;
+}
 
 interface Pending { resolve(v: unknown): void; reject(e: Error): void; }
 
@@ -98,11 +119,24 @@ export class BridgeClient {
   createInstance(pluginId: string, sampleRate: number): Promise<BridgeInstanceInfo> {
     return this.rpc('createInstance', { pluginId, sampleRate, maxBlock: CHUNK });
   }
+  createChain(pluginIds: string[], sampleRate: number): Promise<BridgeChainInfo> {
+    return this.rpc('createChain', { pluginIds, sampleRate, maxBlock: CHUNK });
+  }
+  getChainState(instance: number): Promise<{ states: string[] }> { return this.rpc('getChainState', { instance }); }
+  setChainState(instance: number, states: (string | null | undefined)[]): Promise<void> {
+    return this.rpc('setChainState', { instance, states: states.map(s => s ?? null) });
+  }
+  setPluginBypass(instance: number, pluginIndex: number, bypass: boolean): Promise<void> {
+    return this.rpc('setPluginBypass', { instance, pluginIndex, bypass });
+  }
+  getParameters(instance: number, pluginIndex = 0): Promise<BridgeParameterInfo[]> {
+    return this.rpc('getParameters', { instance, pluginIndex });
+  }
   destroyInstance(instance: number): Promise<void> { return this.rpc('destroyInstance', { instance }); }
-  openEditor(instance: number): Promise<void> { return this.rpc('openEditor', { instance }); }
-  closeEditor(instance: number): Promise<void> { return this.rpc('closeEditor', { instance }); }
-  getState(instance: number): Promise<{ state: string }> { return this.rpc('getState', { instance }); }
-  setState(instance: number, state: string): Promise<void> { return this.rpc('setState', { instance, state }); }
+  openEditor(instance: number, pluginIndex?: number): Promise<void> { return this.rpc('openEditor', { instance, pluginIndex }); }
+  closeEditor(instance: number, pluginIndex?: number): Promise<void> { return this.rpc('closeEditor', { instance, pluginIndex }); }
+  getState(instance: number, pluginIndex?: number): Promise<{ state: string }> { return this.rpc('getState', { instance, pluginIndex }); }
+  setState(instance: number, state: string, pluginIndex?: number): Promise<void> { return this.rpc('setState', { instance, state, pluginIndex }); }
 
   // ---- ARA ----
   araCreate(pluginId: string, sampleRate: number): Promise<BridgeInstanceInfo> {
@@ -146,23 +180,35 @@ export class BridgeClient {
 
   sendProcess(instance: number, seq: number, l: Float32Array, r: Float32Array,
     midi: { off: number; kind: number; pitch: number; vel: number }[],
-    playing: boolean, songPosFrames: number): void {
+    playing: boolean, songPosFrames: number, params: BridgeParameterEvent[] = []): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const frames = l.length;
-    const buf = new ArrayBuffer(24 + midi.length * 8 + frames * 8);
+    const midiEvents = midi.slice(0, 0xffff);
+    const parameterEvents = params.slice(0, 0xffff);
+    const parameterBytes = parameterEvents.length * 20;
+    const headerBytes = parameterEvents.length ? 28 : 24;
+    const buf = new ArrayBuffer(headerBytes + midiEvents.length * 8 + parameterBytes + frames * 8);
     const v = new DataView(buf);
-    v.setUint8(0, 1);
+    v.setUint8(0, parameterEvents.length ? 4 : 1);
     v.setUint8(1, playing ? 1 : 0);
-    v.setUint16(2, midi.length, true);
+    v.setUint16(2, midiEvents.length, true);
     v.setUint32(4, instance, true);
     v.setUint32(8, seq, true);
     v.setUint32(12, frames, true);
     v.setFloat64(16, songPosFrames, true);
-    let off = 24;
-    for (const m of midi) {
+    if (parameterEvents.length) v.setUint16(24, parameterEvents.length, true);
+    let off = headerBytes;
+    for (const m of midiEvents) {
       v.setUint32(off, m.off, true);
       v.setUint8(off + 4, m.kind); v.setUint8(off + 5, m.pitch); v.setUint8(off + 6, m.vel);
       off += 8;
+    }
+    for (const p of parameterEvents) {
+      v.setUint16(off, p.pluginIndex, true);
+      v.setUint32(off + 4, p.off, true);
+      v.setUint32(off + 8, p.paramId, true);
+      v.setFloat64(off + 12, Math.max(0, Math.min(1, p.value)), true);
+      off += 20;
     }
     new Float32Array(buf, off, frames).set(l);
     new Float32Array(buf, off + frames * 4, frames).set(r);
@@ -186,6 +232,7 @@ export class BridgeTrackNode {
   private streamStartCtxTime: number | null = null;
   private framesSent = 0;
   private midiQueue: { sample: number; kind: number; pitch: number; vel: number }[] = [];
+  private paramQueue: { sample: number; pluginIndex: number; paramId: number; value: number }[] = [];
   /** transport info provider: returns [playing, songPosFrames at 'now'] */
   getTransport: () => [boolean, number] = () => [false, 0];
   readonly latencyFrames = 4096;
@@ -216,6 +263,15 @@ export class BridgeTrackNode {
     this.midiQueue.sort((a, b) => a.sample - b.sample);
   }
 
+  /** Queue a normalized VST3 parameter change at an absolute AudioContext time. */
+  parameterEvent(pluginIndex: number, paramId: number, value: number, ctxTime: number): void {
+    const sr = this.ctx.sampleRate;
+    const t0 = this.streamStartCtxTime ?? this.ctx.currentTime;
+    const sample = Math.max(this.framesSent, Math.round((ctxTime - t0) * sr));
+    this.paramQueue.push({ sample, pluginIndex, paramId, value: Math.max(0, Math.min(1, value)) });
+    this.paramQueue.sort((a, b) => a.sample - b.sample);
+  }
+
   private pushBlock(l: Float32Array, r: Float32Array): void {
     this.accL.set(l, this.accFill);
     this.accR.set(r, this.accFill);
@@ -228,8 +284,13 @@ export class BridgeTrackNode {
         const m = this.midiQueue.shift()!;
         midi.push({ off: Math.max(0, m.sample - start), kind: m.kind, pitch: m.pitch, vel: m.vel });
       }
+      const params: BridgeParameterEvent[] = [];
+      while (this.paramQueue.length && this.paramQueue[0].sample < end) {
+        const p = this.paramQueue.shift()!;
+        params.push({ off: Math.max(0, p.sample - start), pluginIndex: p.pluginIndex, paramId: p.paramId, value: p.value });
+      }
       const [playing, songPos] = this.getTransport();
-      this.client.sendProcess(this.instance, this.seq++, this.accL, this.accR, midi, playing, songPos + this.latencyFrames);
+      this.client.sendProcess(this.instance, this.seq++, this.accL, this.accR, midi, playing, songPos + this.latencyFrames, params);
       this.framesSent = end;
       this.accFill = 0;
     }
@@ -245,15 +306,16 @@ export class BridgeTrackNode {
 /** Offline bake: pump audio/MIDI through a fresh instance as fast as possible. */
 export async function bridgeBake(
   client: BridgeClient,
-  pluginId: string,
-  state: string | undefined,
+  slots: { pluginId: string; state?: string; bypass: boolean }[],
   sampleRate: number,
   input: [Float32Array, Float32Array],
   notes: { pitch: number; velocity: number; startSec: number; endSec: number }[],
+  parameterEvents: { sample: number; pluginIndex: number; paramId: number; value: number }[] = [],
 ): Promise<[Float32Array, Float32Array]> {
-  const info = await client.createInstance(pluginId, sampleRate);
+  const info = await client.createChain(slots.map(s => s.pluginId), sampleRate);
   try {
-    if (state) await client.setState(info.instance, state);
+    if (slots.some(s => !!s.state)) await client.setChainState(info.instance, slots.map(s => s.state));
+    for (let i = 0; i < slots.length; i++) if (slots[i].bypass) await client.setPluginBypass(info.instance, i, true);
     const frames = input[0].length;
     const outL = new Float32Array(frames);
     const outR = new Float32Array(frames);
@@ -261,7 +323,9 @@ export async function bridgeBake(
       { sample: Math.round(n.startSec * sampleRate), kind: 1, pitch: n.pitch, vel: Math.round(n.velocity * 127) },
       { sample: Math.round(n.endSec * sampleRate), kind: 0, pitch: n.pitch, vel: 0 },
     ]).sort((a, b) => a.sample - b.sample);
+    const automated = [...parameterEvents].sort((a, b) => a.sample - b.sample);
     let evIdx = 0;
+    let paramIdx = 0;
     let received = 0;
     let resolveDone: () => void; const done = new Promise<void>(res => { resolveDone = res; });
     client.onProcessResult(info.instance, (l, r) => {
@@ -281,7 +345,13 @@ export async function bridgeBake(
         const m = events[evIdx++];
         midi.push({ off: Math.max(0, m.sample - off), kind: m.kind, pitch: m.pitch, vel: m.vel });
       }
-      client.sendProcess(info.instance, seq, l, r, midi, true, off);
+      while (paramIdx < automated.length && automated[paramIdx].sample < off) paramIdx++;
+      const params: BridgeParameterEvent[] = [];
+      while (paramIdx < automated.length && automated[paramIdx].sample < off + CHUNK) {
+        const p = automated[paramIdx++];
+        params.push({ off: p.sample - off, pluginIndex: p.pluginIndex, paramId: p.paramId, value: p.value });
+      }
+      client.sendProcess(info.instance, seq, l, r, midi, true, off, params);
       inflight.count++;
       if (inflight.count % 64 === 0) await new Promise(res => setTimeout(res, 0)); // let ws drain
     }

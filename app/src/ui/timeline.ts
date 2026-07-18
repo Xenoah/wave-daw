@@ -160,7 +160,7 @@ export class Timeline {
       c.fillStyle = '#c8cdd8'; c.font = '11px "Segoe UI"';
       c.fillText(t.name, 10, y + 15, HEADER_W - 20);
       c.fillStyle = '#7d8494'; c.font = '9px "Segoe UI"';
-      const extra = [t.bridgeSlot ? `VST: ${t.bridgeSlot.name}` : '', t.araSlot ? `ARA: ${t.araSlot.name}` : ''].filter(Boolean).join(' ');
+      const extra = [t.bridgeSlots.length ? `VST: ${t.bridgeSlots.map(s => s.name).join(' → ')}` : '', t.araSlot ? `ARA: ${t.araSlot.name}` : ''].filter(Boolean).join(' ');
       c.fillText(t.kind === 'midi' ? 'SYNTH ' + extra : 'AUDIO ' + extra, 10, y + 28, HEADER_W - 20);
       // buttons
       const defs: [string, boolean, () => void][] = [

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:bridge": "node scripts/bridge-chain-smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.1.1",

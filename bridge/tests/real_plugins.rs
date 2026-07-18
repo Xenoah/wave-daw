@@ -89,6 +89,30 @@ fn vital_state_roundtrip() {
 }
 
 #[test]
+fn vital_lists_and_accepts_parameter_changes() {
+    if !Path::new(VITAL).exists() { eprintln!("Vital not installed — skipped"); return; }
+    let info = find_class(VITAL).expect("Vital class");
+    let mut inst = host::PluginInstance::new(Path::new(&info.path), &info.cid, 48000.0, 512).expect("instance");
+    unsafe {
+        let parameters = inst.get_parameters().expect("get parameters");
+        assert!(!parameters.is_empty(), "Vital should expose automatable parameters");
+        let parameter = &parameters[0];
+        assert!(!parameter.title.is_empty(), "parameter title should be decoded from UTF-16");
+        let silence = vec![0.0f32; 512];
+        let (left, right) = inst.process_with_params(
+            &silence,
+            &silence,
+            &[],
+            &[(parameter.id, 127, parameter.default_normalized)],
+            false,
+            0.0,
+        );
+        assert_eq!(left.len(), 512);
+        assert_eq!(right.len(), 512);
+    }
+}
+
+#[test]
 fn th3_processes_audio() {
     if !Path::new(TH3).exists() { eprintln!("TH3 not installed — skipped"); return; }
     let info = find_class(TH3).expect("TH3 class");
@@ -106,6 +130,33 @@ fn th3_processes_audio() {
     }
     println!("th3 energy: {energy}, diff-from-input: {diff}");
     assert!(energy > 0.01, "TH3 should output audio");
+}
+
+#[test]
+fn vital_then_th3_processes_as_a_serial_chain() {
+    if !Path::new(VITAL).exists() || !Path::new(TH3).exists() {
+        eprintln!("Vital or TH3 not installed — skipped");
+        return;
+    }
+    let vital_info = find_class(VITAL).expect("Vital class");
+    let th3_info = find_class(TH3).expect("TH3 class");
+    let mut vital = host::PluginInstance::new(Path::new(&vital_info.path), &vital_info.cid, 48000.0, 512).expect("Vital instance");
+    let mut th3 = host::PluginInstance::new(Path::new(&th3_info.path), &th3_info.cid, 48000.0, 512).expect("TH3 instance");
+    let silence = vec![0.0f32; 512];
+    let mut output_energy = 0.0f32;
+    let mut changed = 0.0f32;
+    unsafe {
+        for block in 0..48 {
+            let midi = if block == 0 { &[(0, 1, 60, 100)][..] } else { &[][..] };
+            let (synth_l, synth_r) = vital.process(&silence, &silence, midi, true, (block * 512) as f64);
+            let (chain_l, _chain_r) = th3.process(&synth_l, &synth_r, &[], true, (block * 512) as f64);
+            output_energy += rms(&chain_l);
+            changed += chain_l.iter().zip(synth_l.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>();
+        }
+    }
+    println!("Vital → TH3 energy: {output_energy}, changed samples: {changed}");
+    assert!(output_energy > 0.01, "serial chain should produce audio");
+    assert!(changed > 0.01, "TH3 should alter Vital's output in the serial chain");
 }
 
 #[test]

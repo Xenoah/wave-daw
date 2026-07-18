@@ -27,10 +27,22 @@ describe('model', () => {
   it('adds defaults for missing fields (forward compat)', () => {
     const p = defaultProject();
     const raw = JSON.parse(serializeProject(p));
-    for (const t of raw.tracks) { delete t.automation; delete t.bridgeSlot; delete t.araSlot; }
+    for (const t of raw.tracks) { delete t.automation; delete t.bridgeSlots; delete t.bridgeSlot; delete t.araSlot; }
     const p2 = deserializeProject(JSON.stringify(raw));
     expect(p2.tracks[0].automation).toEqual([]);
-    expect(p2.tracks[0].bridgeSlot).toBeNull();
+    expect(p2.tracks[0].bridgeSlots).toEqual([]);
+  });
+
+  it('migrates a v2 single bridge slot to a v3 plugin chain', () => {
+    const raw = JSON.parse(serializeProject(defaultProject()));
+    delete raw.tracks[0].bridgeSlots;
+    raw.tracks[0].bridgeSlot = { id: 'slot-1', pluginId: 'plugin', name: 'Legacy VST', kind: 'instrument', bypass: false };
+    raw.version = 2;
+    const p = deserializeProject(JSON.stringify(raw));
+    expect(p.version).toBe(3);
+    expect(p.tracks[0].bridgeSlots).toHaveLength(1);
+    expect(p.tracks[0].bridgeSlots[0].name).toBe('Legacy VST');
+    expect('bridgeSlot' in p.tracks[0]).toBe(false);
   });
 
   it('beat/second conversions are inverse', () => {

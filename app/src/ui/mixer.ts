@@ -3,6 +3,7 @@
 import type { App } from './app';
 import { Track, FxChain, SynthParams } from '../model';
 import { el, btn, knob, modal, toast, fmtDb, fmtHz, fmtMs } from './widgets';
+import { t as tr } from '../i18n';
 
 export class Mixer {
   private app: App;
@@ -47,18 +48,18 @@ export class Mixer {
 
     // bridge / instrument row
     if (t.kind === 'midi') {
-      const synthBtn = btn(t.bridgeSlot ? 'VST▸' : 'Synth', () => {
-        if (t.bridgeSlot) this.bridgeSlotMenu(t);
+      const synthBtn = btn(t.bridgeSlots.length ? `VST ×${t.bridgeSlots.length}▸` : 'Synth', () => {
+        if (t.bridgeSlots.length) this.bridgeChainMenu(t);
         else this.synthEditor(t);
-      }, t.bridgeSlot ? 'fx-on' : '');
+      }, t.bridgeSlots.length ? 'fx-on' : '');
       s.append(synthBtn);
-      if (!t.bridgeSlot && this.app.bridge.connected) {
-        s.append(btn('+VST', () => this.pluginPicker(t, 'instrument'), ''));
+      if (this.app.bridge.connected) {
+        s.append(btn(t.bridgeSlots.length ? '+FX' : '+VST', () => this.pluginPicker(t, t.bridgeSlots.length ? 'fx' : 'instrument'), ''));
       }
     } else {
       const row = el('div', 'btns');
-      if (t.bridgeSlot) row.append(btn('VST▸', () => this.bridgeSlotMenu(t), 'fx-on'));
-      else if (this.app.bridge.connected) row.append(btn('+VST', () => this.pluginPicker(t, 'fx')));
+      if (t.bridgeSlots.length) row.append(btn(`VST×${t.bridgeSlots.length}▸`, () => this.bridgeChainMenu(t), 'fx-on'));
+      if (this.app.bridge.connected) row.append(btn('+VST', () => this.pluginPicker(t, 'fx')));
       if (t.araSlot) row.append(btn('ARA▸', () => this.araMenu(t), 'fx-on'));
       else if (this.app.bridge.connected) row.append(btn('+ARA', () => this.araPicker(t)));
       if (row.childNodes.length) s.append(row);
@@ -264,11 +265,11 @@ export class Mixer {
   // ---------------------------------------------------------------- bridge slots
 
   private pluginPicker(t: Track, kind: 'instrument' | 'fx') {
-    modal('VST3 プラグインを選択', async (body, close) => {
+    modal(tr('mixer.selectVst'), async (body, close) => {
       try {
         const plugins = await this.app.bridge.listPlugins();
         const list = plugins.filter(p => kind === 'instrument' ? p.isInstrument : true);
-        if (!list.length) { body.append(el('div', '', 'プラグインが見つかりません')); return; }
+        if (!list.length) { body.append(el('div', '', tr('mixer.noPlugins'))); return; }
         for (const p of list) {
           const row = el('div', 'list-item');
           row.append(el('span', '', `${p.name} ${p.isInstrument ? '[Inst]' : '[FX]'}${p.hasAra ? ' [ARA]' : ''}`), el('span', 'dim', p.vendor));
@@ -279,34 +280,42 @@ export class Mixer {
     });
   }
 
-  private bridgeSlotMenu(t: Track) {
-    const slot = t.bridgeSlot!;
-    modal(`${slot.name} (${t.name})`, (body, close) => {
+  private bridgeChainMenu(t: Track) {
+    modal(tr('mixer.chainTitle', { track: t.name }), (body, close) => {
       const node = this.app.bridgeNodes.get(t.id);
-      body.append(btn('プラグインUIを開く', async () => {
-        if (!node) { toast('インスタンスがありません', true); return; }
-        try { await this.app.bridge.openEditor(node.instance); } catch (e) { toast(String(e), true); }
-      }));
-      body.append(btn(slot.bypass ? 'バイパス解除' : 'バイパス', () => {
-        slot.bypass = !slot.bypass; this.app.markDirty(); close(); this.rebuild();
-      }));
-      body.append(btn('状態を保存', async () => {
+      t.bridgeSlots.forEach((slot, index) => {
+        const row = el('div', 'plugin-chain-row');
+        const title = el('div', 'plugin-chain-title', `${index + 1}. ${slot.name} ${slot.kind === 'instrument' ? '[Inst]' : '[FX]'}`);
+        const actions = el('div', 'plugin-chain-actions');
+        actions.append(
+          btn('UI', async () => {
+            if (!node) { toast(tr('mixer.instanceMissing'), true); return; }
+            try { await this.app.bridge.openEditor(node.instance, index); } catch (e) { toast(String(e), true); }
+          }),
+          btn(slot.bypass ? tr('mixer.enable') : tr('mixer.bypass'), () => void this.app.setBridgePluginBypass(t, slot.id, !slot.bypass)),
+          btn('↑', () => void this.app.moveBridgePlugin(t, slot.id, -1)),
+          btn('↓', () => void this.app.moveBridgePlugin(t, slot.id, 1)),
+          btn('×', () => { close(); void this.app.detachBridgePlugin(t, slot.id); }),
+        );
+        row.append(title, actions); body.append(row);
+      });
+      body.append(btn(tr('mixer.addEffect'), () => { close(); this.pluginPicker(t, 'fx'); }));
+      body.append(btn(tr('mixer.saveAllStates'), async () => {
         if (!node) return;
         try {
-          slot.state = (await this.app.bridge.getState(node.instance)).state;
-          this.app.markDirty();
-          toast('プラグイン状態を保存しました');
+          const { states } = await this.app.bridge.getChainState(node.instance);
+          states.forEach((state, index) => { if (state && t.bridgeSlots[index]) t.bridgeSlots[index].state = state; });
+          this.app.markDirty(); toast(tr('mixer.chainStateSaved'));
         } catch (e) { toast(String(e), true); }
       }));
-      body.append(btn('削除', () => { close(); void this.app.detachBridgePlugin(t); }));
     });
   }
 
   private araPicker(t: Track) {
-    modal('ARA プラグインを選択', async (body, close) => {
+    modal(tr('ara.select'), async (body, close) => {
       try {
         const plugins = (await this.app.bridge.listPlugins()).filter(p => p.hasAra);
-        if (!plugins.length) { body.append(el('div', '', 'ARA 対応プラグインが見つかりません')); return; }
+        if (!plugins.length) { body.append(el('div', '', tr('ara.notFound'))); return; }
         for (const p of plugins) {
           const row = el('div', 'list-item');
           row.append(el('span', '', p.name), el('span', 'dim', p.vendor));
@@ -321,31 +330,31 @@ export class Mixer {
     const slot = t.araSlot!;
     modal(`ARA: ${slot.name} (${t.name})`, (body, close) => {
       const inst = this.app.araInstances.get(t.id);
-      body.append(btn('エディタUIを開く', async () => {
-        if (inst === undefined) { toast('ARA インスタンスがありません', true); return; }
+      body.append(btn(tr('ara.openEditor'), async () => {
+        if (inst === undefined) { toast(tr('ara.instanceMissing'), true); return; }
         try { await this.app.bridge.openEditor(inst); } catch (e) { toast(String(e), true); }
       }));
-      body.append(btn('ドキュメントを保存 (Archive)', async () => {
+      body.append(btn(tr('ara.saveArchive'), async () => {
         if (inst === undefined) return;
         try {
           slot.archive = (await this.app.bridge.araArchive(inst)).archive;
           this.app.markDirty();
-          toast('ARA アーカイブを保存しました (' + Math.round((slot.archive.length * 3 / 4) / 1024) + ' KB)');
+          toast(tr('ara.archiveSaved', { size: Math.round((slot.archive.length * 3 / 4) / 1024) }));
         } catch (e) { toast(String(e), true); }
       }));
-      body.append(btn('リージョンを再同期', async () => {
-        try { await this.app.syncAraRegions(t); toast('同期しました'); } catch (e) { toast(String(e), true); }
+      body.append(btn(tr('ara.resync'), async () => {
+        try { await this.app.syncAraRegions(t); toast(tr('ara.synced')); } catch (e) { toast(String(e), true); }
       }));
-      body.append(btn('解析ノートを表示', async () => {
+      body.append(btn(tr('ara.showNotes'), async () => {
         if (inst === undefined) return;
         try {
           const clip = t.clips.find(c => c.kind === 'audio');
-          if (!clip || clip.kind !== 'audio') { toast('オーディオクリップがありません', true); return; }
+          if (!clip || clip.kind !== 'audio') { toast(tr('ara.noAudioClip'), true); return; }
           const r = await this.app.bridge.araNotes(inst, clip.fileId);
-          toast(`検出ノート数: ${r.notes.length}`);
+          toast(tr('ara.noteCount', { count: r.notes.length }));
         } catch (e) { toast(String(e), true); }
       }));
-      body.append(btn('ARA を解除', () => { close(); void this.app.detachAra(t); }));
+      body.append(btn(tr('ara.detach'), () => { close(); void this.app.detachAra(t); }));
     });
   }
 }

@@ -54,7 +54,7 @@ docs/screenshot.png     UI スクリーンショット
 - 位置・長さは基本「拍 (beat)」。オーディオクリップの offset/duration/フェードは「秒」。
 - `Project { bpm, timeSig, loop, snap, masterGain, masterFx, tracks[], audioFiles[] }`
 - `Track { kind: 'audio'|'midi', gain, pan, mute/solo/armed/monitor, clips[], fx, synth,
-  automation[], bridgeSlot, araSlot }`
+  automation[], bridgeSlots[], araSlot }`。v2 の `bridgeSlot` は読込み時に v3 の配列へ自動移行。
 - MIDI ノートはクリップ相対拍。`start < 0 || start >= clip.length` のノートは再生・書き出しから除外（トリムの意味を成立させるため。engine.ts / render.ts の両方にガードあり）。
 - `deserializeProject` は欠損フィールドにデフォルトを補完（前方互換）。
 
@@ -72,7 +72,8 @@ docs/screenshot.png     UI スクリーンショット
   (getState) を適用してから実行。
 
 ### Bridge クライアント (`bridge/client.ts`)
-- 自動再接続（5 秒間隔）。接続時にプロジェクトの bridgeSlot/araSlot を復元。
+- 自動再接続（5 秒間隔）。接続時にプロジェクトの bridgeSlots/araSlot を復元。
+- VSTレーンは `vst:<stable slot id>:<u32 parameter id>`。値はVST3 normalized 0..1で、リアルタイムとオフライン書き出しの両方へサンプルオフセット付きで送信。
 - リアルタイム: ワークレット 128 サンプル → 512 に集約して送信。ジッタバッファ 4096 フレーム
   （約 93ms @44.1k）。MIDI はストリームのサンプルクロックに対しサンプル精度で添付。
 - ARA トラック: Web 側クリップ再生をミュートし（clipBus.gain=0）、トランスポート位置
@@ -105,7 +106,7 @@ docs/screenshot.png     UI スクリーンショット
 - `main.rs`: TCP listener → 接続ごとに読み取りスレッド。全リクエストは 1 応答（サーバプッシュなし）。
   プラグイン操作はすべて単一の「エンジンスレッド」へ mpsc で転送（COM/ARA はこのスレッドでのみ呼ぶ）。
   エンジンスレッドはアイドル時に Win32 メッセージポンプ + 100ms ごとに ARA `notifyModelUpdates`。
-- プロトコル詳細は `docs/BRIDGE_PROTOCOL.md`（JSON RPC + バイナリ op1/2=process、op3=ARA PCM アップロード）。
+- プロトコル詳細は `docs/BRIDGE_PROTOCOL.md`（JSON RPC + バイナリ op1=legacy process、op2=response、op3=ARA PCM、op4=VST parameter付きprocess）。
 
 ### VST3 ホスト (`vst3.rs` / `hostobj.rs` / `host.rs`)
 - SDK 非依存。IID は `steinbergmedia/vst3_pluginterfaces` の `DECLARE_CLASS_IID` から転写し、
@@ -167,7 +168,7 @@ docs/screenshot.png     UI スクリーンショット
 ## テスト
 
 ```powershell
-# Web ユニット (12 tests: model/自動化補間/WAV codec)
+# Web ユニット (28 tests: model/自動化補間/WAV codec/ピアノロール/i18n/theme/Bridge packet)
 cd app; npx vitest run
 
 # ブラウザスモーク（vite preview or 本番 URL に対して。Bridge 起動中なら接続確認も含む）
@@ -199,19 +200,19 @@ cd bridge; cargo test --test melodyne_debug -- --nocapture   # 段階別デバ�
 | 録音・読込み・書き出し (WAV/ステム) | ✅ 完了 |
 | ピアノロール + 内蔵シンセ | ✅ 完了 |
 | ミキサー + EQ/Comp/Delay/Reverb | ✅ 完了 |
-| オートメーション | ✅ 完了（9 パラメータ） |
+| オートメーション | ✅ 完了（内蔵9パラメータ + VST3公開パラメータ） |
+| 日本語/英語・dark/light/system・アプリ内ヘルプ | ✅ 完了 |
 | 保存/読込み (IndexedDB + .wdaw) | ✅ 完了 |
 | PWA/オフライン | ✅ 完了 |
 | Pages 自動デプロイ | ✅ 稼働中 |
 | Bridge: VST3 ホスト/UI/状態 | ✅ 完了・実機検証済み |
+| Bridge: 複数プラグイン直列チェーン/バイパス/並べ替え | ✅ 完了・Vital→TH3 E2E済み |
+| Bridge: VST3パラメータ列挙/サンプル精度オートメーション | ✅ 完了・リアルタイム/書き出し統合済み |
 | Bridge: ARA2 参照/編集再生/保存復元 | ✅ 完了（解析はライセンス依存） |
 | Web⇔Bridge 統合 (挿入/ベイク/復元) | ✅ 完了 |
 
 ### 今後の改善候補（未着手）
-- ピアノロールの複数ノート矩形選択、ノートの Ctrl+C/V
 - タイムラインの再生追従スクロールの改善（現在は端到達時ジャンプ）
-- Bridge: 複数プラグイン直列チェーン（現在はトラックあたり 1 スロット）
-- Bridge: パラメータオートメーション送出（IParameterChanges は現在空実装）
 - ARA: 編集レンダーのオフライン書き出し統合のライセンス環境での検証
 - bridge.exe のリリースバイナリ配布（GitHub Releases）
 
