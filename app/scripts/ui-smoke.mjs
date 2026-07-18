@@ -6,7 +6,14 @@ const url = process.argv[2] || 'http://localhost:4173/';
 const shot = process.argv[3] || 'smoke.png';
 
 const browser = await chromium.launch({
-  args: ['--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
+  args: [
+    '--autoplay-policy=no-user-gesture-required',
+    '--use-fake-ui-for-media-stream',
+    '--use-fake-device-for-media-stream',
+    // headless cannot answer Chrome's Local Network Access permission prompt,
+    // so disable the check for the bridge websocket (real users click "Allow")
+    '--disable-features=LocalNetworkAccessChecks',
+  ],
 });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const errors = [];

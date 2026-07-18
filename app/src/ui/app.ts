@@ -616,6 +616,9 @@ export class App {
         const p = el('div', '', 'bridge/ ディレクトリで cargo run --release を実行するか、wave-bridge.exe を起動します。接続先: ws://127.0.0.1:17890');
         p.style.marginTop = '8px'; p.style.color = '#7d8494';
         body.append(p);
+        const p2 = el('div', '', 'Chrome/Edge では「ローカルネットワークへのアクセス」の許可を求められます。「許可」を選択してください。ブロックした場合はアドレスバー左の設定から変更できます。');
+        p2.style.marginTop = '8px'; p2.style.color = '#7d8494';
+        body.append(p2);
         body.append(btn('再接続', () => this.bridge.connect()));
       });
     } else {
