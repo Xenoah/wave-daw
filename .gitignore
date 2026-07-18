@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+*.log
+.DS_Store
+app/dist/
+bridge/target/
+third_party/

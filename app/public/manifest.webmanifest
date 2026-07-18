@@ -1,0 +1,14 @@
+{
+  "name": "WaveDAW",
+  "short_name": "WaveDAW",
+  "description": "Multitrack web DAW with recording, MIDI, mixing and native VST3/ARA2 bridge support",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#101216",
+  "theme_color": "#17191f",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" },
+    { "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
