@@ -33,6 +33,35 @@ export interface EngineCallbacks {
 const LOOKAHEAD_S = 0.15;
 const TICK_MS = 40;
 
+interface OutputClock {
+  currentTime: number;
+  outputLatency?: number;
+  getOutputTimestamp?: () => { contextTime?: number; performanceTime?: number };
+}
+
+/**
+ * Estimate the AudioContext time that is reaching the output device now.
+ * `currentTime` can lead audible output by the device buffer, which makes a
+ * canvas playhead look progressively detached from what the user hears.
+ */
+export function audibleContextTime(
+  ctx: OutputClock,
+  performanceNowMs = typeof performance === 'undefined' ? 0 : performance.now(),
+): number {
+  try {
+    const stamp = ctx.getOutputTimestamp?.();
+    const contextTime = stamp?.contextTime;
+    const performanceTime = stamp?.performanceTime;
+    if (typeof contextTime === 'number' && Number.isFinite(contextTime)
+      && typeof performanceTime === 'number' && Number.isFinite(performanceTime)) {
+      const elapsed = Math.max(0, (performanceNowMs - performanceTime) / 1000);
+      return Math.max(0, Math.min(ctx.currentTime, contextTime + elapsed));
+    }
+  } catch { /* fall through to the latency estimate */ }
+  const latency = Number.isFinite(ctx.outputLatency) ? Math.max(0, ctx.outputLatency ?? 0) : 0;
+  return Math.max(0, ctx.currentTime - latency);
+}
+
 export class Engine {
   ctx: AudioContext;
   project: Project;
@@ -49,6 +78,7 @@ export class Engine {
   private schedBeat = 0;      // next beat to schedule (song position)
   private schedTime = 0;      // ctx time of schedBeat
   private timer: number | null = null;
+  private playRequest = 0;    // invalidates stale async resume/play operations
   private sources: ScheduledSource[] = [];
   private voices: VoiceHandle[] = [];
   private liveVoices = new Map<number, VoiceHandle>();
@@ -153,7 +183,11 @@ export class Engine {
     if (!this.playing) return this.startBeat;
     const p = this.project;
     const bps = p.bpm / 60;
-    let pos = this.startBeat + (this.ctx.currentTime - this.startTime) * bps;
+    // The 60 ms scheduling lead must not move the UI behind the requested
+    // seek point, and the UI clock should follow audible rather than rendered
+    // output when the browser exposes an output timestamp.
+    const elapsed = Math.max(0, audibleContextTime(this.ctx) - this.startTime);
+    let pos = this.startBeat + elapsed * bps;
     if (p.loopEnabled && p.loopEnd > p.loopStart && pos >= p.loopEnd) {
       const len = p.loopEnd - p.loopStart;
       pos = p.loopStart + ((pos - p.loopStart) % len);
@@ -162,25 +196,41 @@ export class Engine {
   }
 
   async play(fromBeat: number) {
-    if (this.playing) this.stop();
-    await this.ctx.resume();
+    const request = ++this.playRequest;
+    if (this.playing) this.clearScheduledPlayback();
     const p = this.project;
     this.playing = true;
-    this.startBeat = fromBeat;
+    this.startBeat = Math.max(0, Number.isFinite(fromBeat) ? fromBeat : 0);
     this.startTime = this.ctx.currentTime + 0.06;
-    this.schedBeat = fromBeat;
+    try {
+      await this.ctx.resume();
+    } catch (err) {
+      if (request === this.playRequest) this.playing = false;
+      throw err;
+    }
+    // A newer seek/stop happened while resume() was pending. Starting this
+    // stale request would make scheduled audio disagree with the UI position.
+    if (request !== this.playRequest || !this.playing) return;
+    this.startTime = this.ctx.currentTime + 0.06;
+    this.schedBeat = this.startBeat;
     this.schedTime = this.startTime;
     // clips already sounding at fromBeat need partial scheduling
-    this.scheduleOverlapping(fromBeat, this.startTime);
+    this.scheduleOverlapping(this.startBeat, this.startTime);
     this.timer = window.setInterval(() => this.tick(), TICK_MS);
     this.tick();
   }
 
   stop() {
-    if (this.timer !== null) { clearInterval(this.timer); this.timer = null; }
     const wasPlaying = this.playing;
-    if (wasPlaying) this.startBeat = this.playheadBeats();
+    const stoppedAt = wasPlaying ? this.playheadBeats() : this.startBeat;
+    ++this.playRequest;
     this.playing = false;
+    this.clearScheduledPlayback();
+    if (wasPlaying) this.startBeat = stoppedAt;
+  }
+
+  private clearScheduledPlayback() {
+    if (this.timer !== null) { clearInterval(this.timer); this.timer = null; }
     for (const s of this.sources) { try { s.node.stop(); } catch { /* noop */ } try { s.gain.disconnect(); } catch { /* noop */ } }
     this.sources = [];
     for (const v of this.voices) v.stop(this.ctx.currentTime);
@@ -190,8 +240,12 @@ export class Engine {
 
   setPlayhead(beat: number) {
     const wasPlaying = this.playing;
-    if (wasPlaying) { this.stop(); void this.play(beat); }
-    else this.startBeat = beat;
+    const target = Math.max(0, Number.isFinite(beat) ? beat : 0);
+    if (wasPlaying) { this.stop(); void this.play(target); }
+    else {
+      ++this.playRequest;
+      this.startBeat = target;
+    }
   }
 
   private beatDurS(): number { return 60 / this.project.bpm; }
