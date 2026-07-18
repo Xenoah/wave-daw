@@ -759,15 +759,11 @@ export class App {
   async syncAraRegions(t: Track) {
     const inst = this.araInstances.get(t.id);
     if (inst === undefined) return;
-    const sr = this.engine.ctx.sampleRate;
     await this.bridge.araClearRegions(inst);
     for (const c of t.clips) {
       if (c.kind !== 'audio') continue;
-      const startFrame = Math.round(beatsToSeconds(c.start, this.project.bpm) * sr);
-      const meta = this.project.audioFiles.find(f => f.id === c.fileId);
-      const srcRate = meta?.sampleRate ?? sr;
-      await this.bridge.araPlaceRegion(inst, c.fileId, startFrame,
-        Math.round(c.duration * sr), Math.round(c.offset * srcRate));
+      const startSec = beatsToSeconds(c.start, this.project.bpm);
+      await this.bridge.araPlaceRegion(inst, c.fileId, startSec, c.duration, c.offset);
     }
   }
 

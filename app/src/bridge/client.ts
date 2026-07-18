@@ -127,8 +127,8 @@ export class BridgeClient {
     }
     await this.rpc('araCommitSource', { instance, sourceIdx: idx });
   }
-  araPlaceRegion(instance: number, sourceId: string, timelineStartFrame: number, durationFrames: number, sourceOffsetFrames: number): Promise<number> {
-    return this.rpc('araPlaceRegion', { instance, sourceId, timelineStartFrame, durationFrames, sourceOffsetFrames });
+  araPlaceRegion(instance: number, sourceId: string, startSec: number, durationSec: number, offsetSec: number): Promise<number> {
+    return this.rpc('araPlaceRegion', { instance, sourceId, startSec, durationSec, offsetSec });
   }
   araClearRegions(instance: number): Promise<void> { return this.rpc('araClearRegions', { instance }); }
   araArchive(instance: number): Promise<{ archive: string }> { return this.rpc('araArchive', { instance }); }
