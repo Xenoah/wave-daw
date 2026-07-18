@@ -1,6 +1,6 @@
 [package]
 name = "wave-bridge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "WaveDAW native bridge: local VST3/ARA2 hosting over WebSocket"
 
