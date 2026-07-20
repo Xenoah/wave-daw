@@ -95,6 +95,7 @@ export class PianoRoll {
   private marqueeMoved = false;
   private eraseUndoTaken = false;
   private previewPitch = -1;
+  private computerKeyboardPitches = new Set<number>();
 
   constructor(app: App, wrap: HTMLElement) {
     this.app = app;
@@ -134,6 +135,11 @@ export class PianoRoll {
     this.selected.clear();
     this.app.markDirty();
     this.app.refresh();
+  }
+
+  setComputerKeyboardPitches(pitches: ReadonlySet<number>) {
+    this.computerKeyboardPitches = new Set(pitches);
+    if (this.app.bottomTab === 'piano') this.draw();
   }
 
   copySelected() {
@@ -267,7 +273,8 @@ export class PianoRoll {
       const y = this.pitchToY(pitch);
       if (y + NOTE_H < RULER_H || y > gridH) continue;
       const black = [1, 3, 6, 8, 10].includes(pitch % 12);
-      c.fillStyle = pitch === this.previewPitch ? '#4f9cf0' : black ? '#232630' : '#d6dae2';
+      const active = pitch === this.previewPitch || this.computerKeyboardPitches.has(pitch);
+      c.fillStyle = active ? '#4f9cf0' : black ? '#232630' : '#d6dae2';
       c.fillRect(0, y + 1, black ? KEY_W * 0.6 : KEY_W - 4, NOTE_H - 1);
       if (pitch % 12 === 0) {
         c.fillStyle = black ? '#d6dae2' : '#3a4050';

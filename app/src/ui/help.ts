@@ -31,7 +31,7 @@ export function showHelp(): void {
     section(body, 'help.shortcutsTitle', [
       'help.shortcut.play', 'help.shortcut.save', 'help.shortcut.undo',
       'help.shortcut.delete', 'help.shortcut.home', 'help.shortcut.move',
-      'help.shortcut.notes',
+      'help.shortcut.notes', 'help.shortcut.keyboard',
     ], true);
     section(body, 'help.bridgeTitle', ['help.bridge', 'help.vstChain', 'help.lnaTrouble']);
     section(body, 'help.limitsTitle', [

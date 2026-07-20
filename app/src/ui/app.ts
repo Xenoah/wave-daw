@@ -16,6 +16,7 @@ import { Mixer } from './mixer';
 import { AutomationEditor } from './automation';
 import { localizeElement, t as tr } from '../i18n';
 import { createPreferencesControls } from './help';
+import { ComputerKeyboardInput, isTextEntryTarget } from './computer-keyboard';
 
 export class App {
   project: Project;
@@ -47,6 +48,7 @@ export class App {
   private panelBodies!: Record<string, HTMLElement>;
   private tabBtns!: Record<string, HTMLButtonElement>;
   private statusMsg!: HTMLElement;
+  private computerKeyboard!: ComputerKeyboardInput<Track>;
   dirty = false;
 
   constructor(root: HTMLElement) {
@@ -55,12 +57,27 @@ export class App {
     this.selectedTrackId = this.project.tracks[0].id;
     this.engine = this.makeEngine();
     this.buildUi();
+    this.computerKeyboard = new ComputerKeyboardInput<Track>({
+      getTarget: () => {
+        const track = this.selectedTrack();
+        return track?.kind === 'midi' ? track : null;
+      },
+      noteOn: (track, pitch, velocity) => this.engine.noteOn(track, pitch, velocity),
+      noteOff: (track, pitch) => this.engine.noteOff(track, pitch),
+      activePitchesChanged: pitches => this.pianoRoll.setComputerKeyboardPitches(pitches),
+      octaveChanged: octave => this.status(tr('status.keyboardOctave', { octave })),
+    });
     this.bridge.onStatus = () => this.updateBridgeUi();
     this.bridge.connect();
     setInterval(() => { if (this.bridge.status === 'disconnected') this.bridge.connect(); }, 5000);
     setInterval(() => { if (this.dirty) void this.saveProject(true); }, 20000);
     requestAnimationFrame(() => this.animate());
     addEventListener('keydown', (e) => this.onKey(e));
+    addEventListener('keyup', (e) => this.onKeyUp(e));
+    addEventListener('blur', () => this.computerKeyboard.releaseAll());
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.computerKeyboard.releaseAll();
+    });
     addEventListener('wave-daw:language-change', () => this.refresh());
     addEventListener('beforeunload', (e) => { if (this.dirty) { e.preventDefault(); } });
   }
@@ -266,6 +283,7 @@ export class App {
   }
 
   private applyProjectJson(s: string) {
+    this.computerKeyboard.releaseAll();
     const wasPlaying = this.engine.playing;
     if (wasPlaying) this.engine.stop();
     const keep = this.project.id;
@@ -319,6 +337,7 @@ export class App {
 
   deleteTrack(t: Track) {
     this.pushUndo();
+    this.computerKeyboard.releaseAll();
     void this.teardownBridgeForTrack(t.id);
     this.project.tracks = this.project.tracks.filter(x => x !== t);
     this.engine.rebuildTracks();
@@ -432,6 +451,7 @@ export class App {
   }
 
   private async switchProject(p: Project, isNew: boolean) {
+    this.computerKeyboard.releaseAll();
     this.engine.stop();
     const externalTrackIds = new Set([...this.bridgeNodes.keys(), ...this.araNodes.keys()]);
     for (const tid of externalTrackIds) await this.teardownBridgeForTrack(tid);
@@ -845,7 +865,7 @@ export class App {
   // ------------------------------------------------ keyboard
 
   private onKey(e: KeyboardEvent) {
-    if ((e.target as HTMLElement).tagName === 'INPUT' || (e.target as HTMLElement).tagName === 'SELECT') return;
+    if (isTextEntryTarget(e.target)) return;
     if (e.code === 'Space') { e.preventDefault(); this.togglePlay(); }
     else if (e.ctrlKey && e.key === 'z') { e.preventDefault(); this.undo(); }
     else if (e.ctrlKey && (e.key === 'y' || (e.shiftKey && e.key === 'Z'))) { e.preventDefault(); this.redo(); }
@@ -868,5 +888,10 @@ export class App {
       this.timeline.drawPlayhead();
       if (this.bottomTab === 'piano') this.pianoRoll.drawPlayhead();
     }
+    else if (this.computerKeyboard.handleKeyDown(e)) e.preventDefault();
+  }
+
+  private onKeyUp(e: KeyboardEvent) {
+    if (this.computerKeyboard.handleKeyUp(e.code)) e.preventDefault();
   }
 }
